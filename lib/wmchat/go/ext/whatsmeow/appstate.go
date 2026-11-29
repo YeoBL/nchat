@@ -67,7 +67,7 @@ func (cli *Client) fetchAppState(ctx context.Context, name appstate.WAPatchName,
 	wantSnapshot := fullSync
 	var eventsToDispatch []any
 	eventsToDispatchPtr := &eventsToDispatch
-	if fullSync && !cli.EmitAppStateEventsOnFullSync {
+	if fullSync && name != appstate.WAPatchRegularHigh && !cli.EmitAppStateEventsOnFullSync {
 		eventsToDispatchPtr = nil
 	}
 	for hasMore {
@@ -108,15 +108,15 @@ func (cli *Client) handleAppStateRecovery(
 	}
 	var eventsToDispatch []any
 	eventsToDispatchPtr := &eventsToDispatch
-	if !cli.EmitAppStateEventsOnFullSync {
-		eventsToDispatchPtr = nil
-	}
 	snapshot, err := appstate.ParseRecovery(result[0].GetSyncdSnapshotFatalRecoveryResponse())
 	if err != nil {
 		cli.Log.Warnf("Failed to parse app state recovery blob for %s: %v", reqID, err)
 		return true
 	}
 	name := appstate.WAPatchName(snapshot.GetCollectionName())
+	if name != appstate.WAPatchRegularHigh && !cli.EmitAppStateEventsOnFullSync {
+		eventsToDispatchPtr = nil
+	}
 	version := snapshot.GetVersion().GetVersion()
 	currentVersion, _, err := cli.Store.AppState.GetAppStateVersion(ctx, string(name))
 	if err != nil {
@@ -185,12 +185,17 @@ func (cli *Client) collectEventsToDispatch(
 			return fmt.Errorf("failed to update contact store with data from snapshot: %v", err)
 		}
 	}
+	emitAll := eventsToDispatch != nil && (!fullSync || cli.EmitAppStateEventsOnFullSync)
 	for _, mutation := range mutations {
-		if eventsToDispatch != nil && mutation.Operation == waServerSync.SyncdMutation_SET {
+		favorites := name == appstate.WAPatchRegularHigh && len(mutation.Index) > 0 && mutation.Index[0] == appstate.IndexFavorites
+		if eventsToDispatch != nil && favorites && mutation.Operation == waServerSync.SyncdMutation_REMOVE {
+			*eventsToDispatch = append(*eventsToDispatch, &events.AppState{Index: mutation.Index})
+		}
+		if (emitAll || (eventsToDispatch != nil && favorites)) && mutation.Operation == waServerSync.SyncdMutation_SET {
 			*eventsToDispatch = append(*eventsToDispatch, &events.AppState{Index: mutation.Index, SyncActionValue: mutation.Action})
 		}
 		evt := cli.dispatchAppState(ctx, name, mutation, fullSync)
-		if eventsToDispatch != nil && evt != nil {
+		if emitAll && evt != nil {
 			*eventsToDispatch = append(*eventsToDispatch, evt)
 		}
 	}

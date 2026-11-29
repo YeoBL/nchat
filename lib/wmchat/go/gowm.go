@@ -277,7 +277,7 @@ func AddConn(conn *whatsmeow.Client, path string, sendType int) int {
 	states[connId] = None
 	timeReads[connId] = make(map[string]time.Time)
 	expirations[connId] = make(map[string]uint32)
-	handlers[connId] = &WmEventHandler{connId: connId, mutes: &chatMuteState{}}
+	handlers[connId] = &WmEventHandler{connId: connId, mutes: &chatMuteState{}, favorites: &widgetFavorites{}}
 	sendTypes[connId] = sendType
 	namesSynced[connId] = false
 	var loadErr error
@@ -895,6 +895,7 @@ func (s *ncSignalLogger) Configure(ss string) {
 
 // event handling
 type WmEventHandler struct {
+	favorites       *widgetFavorites       // Shared with copied importers.
 	mutes           *chatMuteState         // Shared by copied history importers for this connection.
 	notifyMute      func(int, string, int) // Optional offline mute sink.
 	connId          int
@@ -943,6 +944,7 @@ func (handler *WmEventHandler) HandleEvent(rawEvt interface{}) {
 		SetState(handler.connId, Connected)
 		CWmSetStatus(handler.connId, FlagOnline)
 		CWmClearStatus(handler.connId, FlagConnecting)
+		handler.loadWidgetFavorites()
 
 	case *events.Disconnected:
 		// disconnected
@@ -1003,6 +1005,10 @@ func (handler *WmEventHandler) HandleEvent(rawEvt interface{}) {
 		CWmUpdateMuteNotify(handler.connId, evt.ID.String(), BoolToInt(evt.Mute == types.NewsletterMuteOn))
 
 	case *events.AppState:
+		if len(evt.Index) > 0 && evt.Index[0] == appstate.IndexFavorites {
+			handler.handleWidgetFavorites(evt)
+			return
+		}
 		LOG_TRACE(fmt.Sprintf("%#v - %#v / %#v", evt, evt.Index, evt.SyncActionValue))
 
 	case *events.MarkChatAsRead:

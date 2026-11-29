@@ -15,6 +15,7 @@ struct UnreadChat: Codable, Equatable {
     let cachePath: String
     var revision: Int64 = 0
     var messageIDs: [String] = []
+    var isFavourite: Bool? = nil
     var key: String { cachePath + "\n" + id }
 }
 
@@ -111,6 +112,9 @@ struct Snapshot: Codable {
     var error: String? = nil
     var syncOffline = false
     var total: Int { chats.reduce(0) { $0 + $1.count } }
+    var hasFavouriteUnread: Bool {
+        !syncOffline && error == nil && chats.contains { $0.isFavourite == true && $0.count > 0 }
+    }
     var title: String { syncOffline ? "nchat offline" : (error == nil ? "nchat \(total)" : "nchat ?") }
 }
 
@@ -360,6 +364,14 @@ final class Reader {
         return try cache.preview(chatID: chat.id)
     }
 
+    private func favouriteChatIDs(profile: String) -> Set<String> {
+        let path = URL(fileURLWithPath: root).deletingLastPathComponent()
+            .appendingPathComponent("profiles").appendingPathComponent(profile)
+            .appendingPathComponent("widget-favorites")
+        guard let text = try? String(contentsOf: path, encoding: .utf8) else { return [] }
+        return Set(text.split(whereSeparator: \.isNewline).map(String.init))
+    }
+
     func snapshot() -> Snapshot {
         let offline = checkBackend && !WidgetReplyBridge.backendRunning(configRoot: URL(fileURLWithPath: root).deletingLastPathComponent().path)
         do {
@@ -374,7 +386,12 @@ final class Reader {
                     caches[path] = try Cache(path: path, service: profile.hasPrefix("Telegram_") ? "Telegram" : "WhatsApp")
                 }
                 caches[path]!.dismissed = dismissed[path] ?? []
-                chats += try caches[path]!.rows()
+                let favourites = favouriteChatIDs(profile: profile)
+                chats += try caches[path]!.rows().map { row in
+                    var chat = row
+                    chat.isFavourite = favourites.contains(chat.id)
+                    return chat
+                }
             }
             let nativeWhatsAppPath = FileManager.default.homeDirectoryForCurrentUser.path +
                 "/Library/Group Containers/group.net.whatsapp.WhatsApp.shared/ChatStorage.sqlite"
@@ -397,8 +414,23 @@ func menuLines(_ snapshot: Snapshot) -> [String] {
     return snapshot.chats.map {
         // Control characters in a chat name must not create fake menu rows.
         let name = $0.name.components(separatedBy: .controlCharacters).joined(separator: " ")
-        return "\($0.count) · \(name) — \($0.service)"
+        let favourite = $0.isFavourite == true ? " · Favourite" : ""
+        return "\($0.count) · \(name) — \($0.service)\(favourite)"
     }
+}
+
+func unreadStatusImage(_ state: Snapshot) -> NSImage? {
+    let symbol = state.syncOffline || state.error != nil ? "exclamationmark.bubble" :
+        (state.total > 0 ? "bubble.left.fill" : "bubble.left")
+    let image = NSImage(systemSymbolName: symbol, accessibilityDescription:
+        state.hasFavouriteUnread ? "Unread from a favourite chat" : "nchat unread messages")
+    if state.hasFavouriteUnread {
+        let coloured = image?.withSymbolConfiguration(.init(paletteColors: [.systemOrange]))
+        coloured?.isTemplate = false
+        if let coloured = coloured { return coloured }
+    }
+    image?.isTemplate = true
+    return image
 }
 
 final class FlippedView: NSView { override var isFlipped: Bool { true } }
@@ -1285,9 +1317,7 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         if signature == previous { return }
         previous = signature
         item.button?.title = state.syncOffline ? "–" : (state.error == nil ? "\(state.total)" : "?")
-        let symbol = state.syncOffline || state.error != nil ? "exclamationmark.bubble" : (state.total > 0 ? "bubble.left.fill" : "bubble.left")
-        item.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "nchat unread messages")
-        item.button?.image?.isTemplate = true
+        item.button?.image = unreadStatusImage(state)
         item.button?.imagePosition = .imageLeading
         item.button?.toolTip = lines.joined(separator: "\n")
         item.button?.setAccessibilityLabel(state.title + ". " + lines.joined(separator: ". "))
@@ -1641,9 +1671,9 @@ func testWidgetPolls(_ root: URL) {
 }
 
 func selfTest() throws {
-    func expect(_ value: @autoclosure () throws -> Bool) rethrows {
+    func expect(_ value: @autoclosure () throws -> Bool, line: UInt = #line) rethrows {
         let result = try value()
-        precondition(result)
+        precondition(result, line: line)
     }
     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -1713,10 +1743,26 @@ func selfTest() throws {
     sql("DELETE FROM messages WHERE id='left-channel-post';")
     print("PASS: left channels excluded from count/list/preview after restart and new cached posts; metadata refresh preserves leave; rejoin restores eligibility")
     let dismissReader = Reader(root: root.appendingPathComponent("history").path, checkBackend: false)
+    let favoritesPath = root.appendingPathComponent("profiles/Telegram_fixture/widget-favorites")
+    try FileManager.default.createDirectory(at: favoritesPath.deletingLastPathComponent(), withIntermediateDirectories: true)
+    expect(!dismissReader.snapshot().hasFavouriteUnread)
+    try "one\narchive\n".write(to: favoritesPath, atomically: true, encoding: .utf8)
+    let favouriteState = dismissReader.snapshot()
+    expect(favouriteState.hasFavouriteUnread && favouriteState.total == 2)
+    expect(favouriteState.chats.filter { $0.isFavourite == true }.map(\.id) == ["one"])
+    expect(menuLines(favouriteState).contains { $0.contains("Favourite") })
+    expect(unreadStatusImage(favouriteState)?.isTemplate == false)
+    expect(unreadStatusImage(Snapshot(chats: favouriteState.chats, syncOffline: true))?.isTemplate == true)
+    try "".write(to: favoritesPath, atomically: true, encoding: .utf8)
+    expect(!dismissReader.snapshot().hasFavouriteUnread) // Same unread count, new membership file.
+    try "one\n".write(to: favoritesPath, atomically: true, encoding: .utf8)
     let selected = dismissReader.snapshot().chats.first { $0.id == "one" }!
     let cacheBeforeClear = try Data(contentsOf: URL(fileURLWithPath: path))
     try dismissReader.clear(selected)
     expect(dismissReader.snapshot().chats.map { $0.id } == ["two"])
+    expect(!dismissReader.snapshot().hasFavouriteUnread)
+    expect(unreadStatusImage(dismissReader.snapshot())?.isTemplate == true)
+    print("PASS: favourite unread badge updates with membership and dismissal; archived and offline states stay normal")
     try expect(dismissReader.preview(selected).isEmpty)
     try expect(Data(contentsOf: URL(fileURLWithPath: path)) == cacheBeforeClear)
     let reopened = Reader(root: root.appendingPathComponent("history").path, checkBackend: false)
