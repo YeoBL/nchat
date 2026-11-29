@@ -27,6 +27,7 @@
 #include <td/telegram/td_api.hpp>
 
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include <td/telegram/Client.h>
 
@@ -119,6 +120,11 @@ public:
 private:
   std::string m_ProfileId;
   std::string m_ProfileDir;
+  int32_t m_FavoritesFolder = 0;
+  uint64_t m_FavoritesGeneration = 0;
+  std::set<int64_t> m_FavoriteChats;
+  void PublishFavoriteChats();
+  void UpdateFavoriteChat(int64_t p_ChatId, const td::td_api::chatPosition& p_Position);
   std::function<void(std::shared_ptr<ServiceMessage>)> m_MessageHandler;
 
   bool m_Running = false;
@@ -2339,6 +2345,32 @@ void TgChat::Impl::InitConfig()
   m_Config = Config(configPath, defaultConfig);
 }
 
+void TgChat::Impl::PublishFavoriteChats()
+{
+  if (m_ProfileDir.empty()) return;
+  const std::string target = m_ProfileDir + "/widget-favorites";
+  std::string temporary = target + ".XXXXXX";
+  const int fd = mkstemp(&temporary[0]);
+  if (fd < 0) return;
+  std::string data;
+  for (auto id : m_FavoriteChats) data += StrUtil::NumToHex(id) + "\n";
+  const bool written = write(fd, data.data(), data.size()) == static_cast<ssize_t>(data.size());
+  const bool closed = close(fd) == 0;
+  if (!written || !closed || rename(temporary.c_str(), target.c_str()) != 0)
+    unlink(temporary.c_str());
+}
+
+void TgChat::Impl::UpdateFavoriteChat(int64_t p_ChatId, const td::td_api::chatPosition& p_Position)
+{
+  if (!m_FavoritesFolder || !p_Position.list_ ||
+      p_Position.list_->get_id() != td::td_api::chatListFolder::ID) return;
+  const auto& folder = static_cast<const td::td_api::chatListFolder&>(*p_Position.list_);
+  if (folder.chat_folder_id_ != m_FavoritesFolder) return;
+  const bool changed = p_Position.order_ != 0 ? m_FavoriteChats.insert(p_ChatId).second :
+    m_FavoriteChats.erase(p_ChatId) != 0;
+  if (changed) PublishFavoriteChats();
+}
+
 void TgChat::Impl::Cleanup()
 {
   SendQuery(td::td_api::make_object<td::td_api::close>(), { });
@@ -2403,6 +2435,8 @@ void TgChat::Impl::ProcessUpdate(td::td_api::object_ptr<td::td_api::Object> upda
 
     if (!update_new_chat.chat_) return;
     const int64_t contactId = update_new_chat.chat_->id_;
+    for (const auto& position : update_new_chat.chat_->positions_)
+      if (position) UpdateFavoriteChat(contactId, *position);
     NotifyMute(contactId, m_NotificationMutes.SetChat(*update_new_chat.chat_));
     ContactInfo contactInfo;
     contactInfo.id = StrUtil::NumToHex(contactId);
@@ -2685,6 +2719,37 @@ void TgChat::Impl::ProcessUpdate(td::td_api::object_ptr<td::td_api::Object> upda
     newMessageIsPinnedNotify->isPinned = update_message_is_pinned.is_pinned_;
     CallMessageHandler(newMessageIsPinnedNotify);
   },
+  [this](td::td_api::updateChatFolders& update)
+  {
+    m_FavoritesFolder = 0;
+    const auto generation = ++m_FavoritesGeneration;
+    for (const auto& folder : update.chat_folders_)
+    {
+      if (!folder || !folder->name_ || !folder->name_->text_) continue;
+      std::string title = StrUtil::ToLower(folder->name_->text_->text_);
+      StrUtil::Trim(title);
+      if (title == "favorites" || title == "favourites")
+      {
+        m_FavoritesFolder = folder->id_;
+        break;
+      }
+    }
+    if (!m_FavoritesFolder)
+    {
+      m_FavoriteChats.clear();
+      PublishFavoriteChats();
+      return;
+    }
+    auto list = td::td_api::make_object<td::td_api::chatListFolder>(m_FavoritesFolder);
+    SendQuery(td::td_api::make_object<td::td_api::getChats>(std::move(list), std::numeric_limits<int32_t>::max()),
+      [this, generation](Object result)
+    {
+      if (generation != m_FavoritesGeneration || !result || result->get_id() != td::td_api::chats::ID) return;
+      const auto& ids = static_cast<const td::td_api::chats&>(*result).chat_ids_;
+      m_FavoriteChats = {ids.begin(), ids.end()};
+      PublishFavoriteChats();
+    });
+  },
   [this](td::td_api::updateChatPosition& update_chat_position)
   {
     LOG_TRACE("update chat position");
@@ -2692,6 +2757,7 @@ void TgChat::Impl::ProcessUpdate(td::td_api::object_ptr<td::td_api::Object> upda
     auto position = td::move_tl_object_as<td::td_api::chatPosition>(update_chat_position.position_);
     if (position)
     {
+      UpdateFavoriteChat(update_chat_position.chat_id_, *position);
       auto chatList = td::move_tl_object_as<td::td_api::ChatList>(position->list_);
       if (chatList && (chatList->get_id() == td::td_api::chatListMain::ID))
       {
@@ -2840,9 +2906,18 @@ void TgChat::Impl::ProcessUpdate(td::td_api::object_ptr<td::td_api::Object> upda
   {
     LOG_TRACE("update have pending notifications");
   },
-  [](td::td_api::updateChatLastMessage&)
+  [this](td::td_api::updateChatLastMessage& update)
   {
-    LOG_TRACE("update chat last message");
+    if (!m_FavoritesFolder) return;
+    for (const auto& position : update.positions_)
+      if (position) UpdateFavoriteChat(update.chat_id_, *position);
+    const bool inFolder = std::any_of(update.positions_.begin(), update.positions_.end(), [this](const auto& position)
+    {
+      return position && position->order_ != 0 && position->list_ &&
+        position->list_->get_id() == td::td_api::chatListFolder::ID &&
+        static_cast<const td::td_api::chatListFolder&>(*position->list_).chat_folder_id_ == m_FavoritesFolder;
+    });
+    if (!inFolder && m_FavoriteChats.erase(update.chat_id_)) PublishFavoriteChats();
   },
   [](td::td_api::updateDiceEmojis&)
   {
