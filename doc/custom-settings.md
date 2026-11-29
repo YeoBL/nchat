@@ -72,6 +72,15 @@ The menu-bar companion accepts `--history-root /path/to/nchat/history` for a
 nondefault profile location. Account credentials, databases, cached media and
 private drafts must remain outside Git.
 
+### Favourite unread messages
+
+The menu-bar icon turns amber while the widget shows unread messages from a
+favourite chat. Manage WhatsApp chats in its built-in Favorites list. For
+Telegram, use Settings → Chat Folders to create a folder called `Favorites`
+or `Favourites` and add the chats you want highlighted. nchat picks up folder
+and list updates automatically while connected. The widget's existing unread
+filters still apply, including for muted chats.
+
 ## Join and leave events
 
 Telegram and WhatsApp membership entries (`[Joined]`, `[Left]`, `[Added …]`,

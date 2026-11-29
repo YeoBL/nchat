@@ -16,6 +16,12 @@ share an implementation commit. Checks below describe the final integrated
 build, not a claim that every reconstructed intermediate backend snapshot was
 independently runnable. The widget snapshots were independently compiled.
 
+## Favourite unread indicator — 29 November 2026
+
+| Change | Access / effect | Implementation commit | Verification / limits |
+|---|---|---|---|
+| Amber menu-bar icon for favourite unreads | Automatic. The widget uses WhatsApp's built-in Favorites list and the Telegram chat folder named `Favorites` or `Favourites`. The icon returns to its normal colour when the widget has no favourite unreads. Existing notification filters still apply. | [18bdddd5](https://github.com/YeoBL/nchat/commit/18bdddd5) | Native build, WhatsApp race tests and widget self-tests pass. AppKit renders the amber icon. The connected WhatsApp profile supplied favourite entries. Telegram has no matching folder on this account, and no live favourite unread was present during verification. |
+
 ## WhatsApp View Once phone handoff — 28 November 2026
 
 | Change | Access / effect | Commit | Verification / limits |
