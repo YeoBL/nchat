@@ -140,15 +140,22 @@ int main() try
     // They must still persist, without filling a gap or resetting sequence state.
     MessageCache::m_CheckSequence["test"] = true;
     writer << "INSERT INTO messages(chatId,id,text,timeSent,isRead,isSequence) "
-      "VALUES('edit-sync','existing','original',1000,1,0);";
+      "VALUES('edit-sync','existing','original',1000,0,0),"
+      "('edit-sync','still-unread','another original',2000,0,1);";
     auto notify = std::make_shared<NewMessagesNotify>("test");
     notify->success = true; notify->chatId = "edit-sync"; notify->sequence = false;
     notify->contentUpdate = true;
     ChatMessage edited;
     edited.id = "existing"; edited.text = "updated Unicode ✓";
-    edited.isEdited = true; edited.isRead = false; edited.timeSent = 9000;
+    edited.isEdited = true; edited.isRead = false; edited.isOutgoing = false; edited.timeSent = 9000;
     notify->chatMessages = {edited};
+    auto read = std::make_shared<NewMessageStatusNotify>("test");
+    read->chatId = "edit-sync"; read->msgId = edited.id; read->isRead = true;
+    MessageCache::AddFromServiceMessage("test", read);
     MessageCache::AddFromServiceMessage("test", notify);
+    auto unreadEdit = std::make_shared<NewMessagesNotify>(*notify);
+    unreadEdit->chatMessages.front().id = "still-unread";
+    MessageCache::AddFromServiceMessage("test", unreadEdit);
     auto transient = std::make_shared<NewMessagesNotify>(*notify);
     transient->contentUpdate = false;
     transient->chatMessages.front().id = "temporary-display";
@@ -158,6 +165,7 @@ int main() try
     assert(MessageCache::GetOneMessage("test", "edit-sync", edited.id, stored));
     assert(stored.front().text == edited.text && stored.front().isEdited && stored.front().isRead);
     assert(stored.front().timeSent == 1000);
+    assert(MessageCache::GetUnreadMessageIds("test", "edit-sync") == std::vector<std::string>{"still-unread"});
     std::vector<ChatMessage> temporary;
     assert(!MessageCache::GetOneMessage("test", "edit-sync", "temporary-display", temporary));
     writer << "SELECT isSequence FROM messages WHERE chatId='edit-sync' AND id='existing';" >> count;
