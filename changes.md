@@ -16,6 +16,12 @@ share an implementation commit. Checks below describe the final integrated
 build, not a claim that every reconstructed intermediate backend snapshot was
 independently runnable. The widget snapshots were independently compiled.
 
+## Read state after WhatsApp message edits — 30 November 2026
+
+| Change | Access / effect | Implementation commit | Verification / limits |
+|---|---|---|---|
+| Keep read WhatsApp edits out of Unread | Automatic. The widget can match a phone-number chat to the Mac app's linked-ID chat by the original incoming message IDs. It clears the stale alert when the matching native chat is caught up and has zero unreads. New WhatsApp edits preserve the current read flag and original timestamp when applied to the nchat cache. | [f50dde7f](https://github.com/YeoBL/nchat/commit/f50dde7f) | Compared the old and patched widget with the affected real cache: only the patched build excluded the stale alert, with the original cached flag untouched. Native widget and production cache fixtures cover both address directions, unknown and ambiguous matches, genuinely unread messages and receipts queued before edits. Native reconciliation requires access to the Mac app's local chat database. |
+
 ## Favourite unread indicator — 29 November 2026
 
 | Change | Access / effect | Implementation commit | Verification / limits |

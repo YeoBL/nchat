@@ -136,18 +136,49 @@ func whatsappChatsConfirmedRead(_ chats: [UnreadChat], databasePath: String) -> 
           let statement = statement else { sqlite3_finalize(statement); return [] }
     defer { sqlite3_finalize(statement) }
     let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+    // The Mac app can use a linked ID for a chat that nchat stores by phone (or vice versa).
+    // Require every pending incoming message to match in one native chat before using its read state.
+    var byMessage: OpaquePointer?
+    sqlite3_prepare_v2(db, """
+        WITH wanted AS (SELECT DISTINCT value FROM json_each(?1))
+        SELECT c.ZUNREADCOUNT, c.ZLASTMESSAGEDATE FROM wanted w
+        CROSS JOIN ZWAMESSAGE m ON m.ZSTANZAID = w.value AND m.ZISFROMME = 0
+        JOIN ZWACHATSESSION c ON c.Z_PK = m.ZCHATSESSION
+        WHERE c.ZCONTACTJID LIKE ?2
+        GROUP BY c.Z_PK
+        HAVING COUNT(DISTINCT m.ZSTANZAID) = (SELECT COUNT(*) FROM wanted)
+        LIMIT 2
+        """, -1, &byMessage, nil)
+    defer { sqlite3_finalize(byMessage) }
+    func isCaughtUp(_ row: OpaquePointer, through timestamp: Int64) -> Bool {
+        guard sqlite3_column_type(row, 0) != SQLITE_NULL,
+              sqlite3_column_type(row, 1) != SQLITE_NULL else { return false }
+        let nativeLatestUnix = sqlite3_column_double(row, 1) + 978_307_200 // Core Data epoch.
+        return sqlite3_column_int64(row, 0) == 0 && nativeLatestUnix >= Double(timestamp / 1000)
+    }
     var confirmed: Set<String> = []
     for chat in chats where chat.service == "WhatsApp" {
         sqlite3_reset(statement)
         sqlite3_clear_bindings(statement)
-        guard sqlite3_bind_text(statement, 1, chat.id, -1, transient) == SQLITE_OK,
-              sqlite3_step(statement) == SQLITE_ROW,
-              sqlite3_column_type(statement, 0) != SQLITE_NULL,
-              sqlite3_column_type(statement, 1) != SQLITE_NULL else { continue }
-        let nativeLatestUnix = Int64(sqlite3_column_double(statement, 1)) + 978_307_200 // Core Data epoch.
-        if sqlite3_column_int64(statement, 0) == 0 && nativeLatestUnix >= chat.latest / 1000 {
-            confirmed.insert(chat.key)
+        guard sqlite3_bind_text(statement, 1, chat.id, -1, transient) == SQLITE_OK else { continue }
+        let direct = sqlite3_step(statement)
+        if direct == SQLITE_ROW {
+            if isCaughtUp(statement, through: chat.latest) { confirmed.insert(chat.key) }
+            continue
         }
+        guard direct == SQLITE_DONE, let byMessage, !chat.messageIDs.isEmpty else { continue }
+        let alternateAddress: String
+        if chat.id.hasSuffix("@s.whatsapp.net") { alternateAddress = "%@lid" }
+        else if chat.id.hasSuffix("@lid") { alternateAddress = "%@s.whatsapp.net" }
+        else { continue }
+        guard let ids = try? JSONEncoder().encode(chat.messageIDs) else { continue }
+        sqlite3_reset(byMessage)
+        sqlite3_clear_bindings(byMessage)
+        guard sqlite3_bind_text(byMessage, 1, String(decoding: ids, as: UTF8.self), -1, transient) == SQLITE_OK,
+              sqlite3_bind_text(byMessage, 2, alternateAddress, -1, transient) == SQLITE_OK,
+              sqlite3_step(byMessage) == SQLITE_ROW,
+              isCaughtUp(byMessage, through: chat.latest), sqlite3_step(byMessage) == SQLITE_DONE else { continue }
+        confirmed.insert(chat.key)
     }
     return confirmed
 }
@@ -1696,6 +1727,34 @@ func selfTest() throws {
     expect(whatsappChatsConfirmedRead([waCandidate], databasePath: nativePath).isEmpty)
     expect(whatsappChatsConfirmedRead([waCandidate], databasePath: nativePath + ".missing").isEmpty)
     print("PASS: native WhatsApp zero suppresses only caught-up chats; unread, stale and absent databases keep alerts")
+    nativeSQL("""
+        ALTER TABLE ZWACHATSESSION ADD COLUMN Z_PK INTEGER;
+        CREATE TABLE ZWAMESSAGE(ZSTANZAID TEXT,ZISFROMME INT,ZCHATSESSION INT);
+        INSERT INTO ZWACHATSESSION VALUES('native@lid',0,3,42);
+        INSERT INTO ZWAMESSAGE VALUES('edited',0,42);
+        """)
+    var aliased = UnreadChat(id: "example@s.whatsapp.net", name: "Test", service: "WhatsApp", count: 1,
+        latest: 978_307_203_200, cachePath: "test", messageIDs: ["edited"])
+    expect(whatsappChatsConfirmedRead([aliased], databasePath: nativePath) == [aliased.key])
+    var unmatched = aliased
+    unmatched.messageIDs.append("new-absent")
+    expect(whatsappChatsConfirmedRead([unmatched], databasePath: nativePath).isEmpty)
+    nativeSQL("UPDATE ZWACHATSESSION SET ZUNREADCOUNT=1 WHERE Z_PK=42;")
+    expect(whatsappChatsConfirmedRead([aliased], databasePath: nativePath).isEmpty)
+    nativeSQL("UPDATE ZWACHATSESSION SET ZUNREADCOUNT=0,ZLASTMESSAGEDATE=2 WHERE Z_PK=42;")
+    expect(whatsappChatsConfirmedRead([aliased], databasePath: nativePath).isEmpty)
+    nativeSQL("UPDATE ZWACHATSESSION SET ZLASTMESSAGEDATE=3 WHERE Z_PK=42;")
+    nativeSQL("INSERT INTO ZWACHATSESSION VALUES('another@lid',0,3,43); INSERT INTO ZWAMESSAGE VALUES('edited',0,43);")
+    expect(whatsappChatsConfirmedRead([aliased], databasePath: nativePath).isEmpty)
+    nativeSQL("DELETE FROM ZWAMESSAGE WHERE ZCHATSESSION=43; UPDATE ZWAMESSAGE SET ZISFROMME=1;")
+    expect(whatsappChatsConfirmedRead([aliased], databasePath: nativePath).isEmpty)
+    nativeSQL("UPDATE ZWAMESSAGE SET ZISFROMME=0; INSERT INTO ZWACHATSESSION VALUES('example@s.whatsapp.net',1,3,44);")
+    expect(whatsappChatsConfirmedRead([aliased], databasePath: nativePath).isEmpty)
+    nativeSQL("UPDATE ZWACHATSESSION SET ZCONTACTJID='native@s.whatsapp.net' WHERE Z_PK=42;")
+    aliased = UnreadChat(id: "example@lid", name: "Test", service: "WhatsApp", count: 1,
+        latest: 978_307_203_200, cachePath: "test", messageIDs: ["edited"])
+    expect(whatsappChatsConfirmedRead([aliased], databasePath: nativePath) == [aliased.key])
+    print("PASS: native WhatsApp read reconciliation matches unique incoming messages across phone and linked IDs")
     var db: OpaquePointer?
     let profile = root.appendingPathComponent("history/Telegram_fixture")
     try FileManager.default.createDirectory(at: profile, withIntermediateDirectories: true)

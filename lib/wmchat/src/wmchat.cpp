@@ -1160,7 +1160,10 @@ void WmNewMessagesNotify(int p_ConnId, char* p_ChatId, char* p_MsgId, char* p_Se
     newMessagesNotify->chatMessages = std::vector<ChatMessage>({ chatMessage });
     newMessagesNotify->cached = false;
     newMessagesNotify->historical = (p_IsRead == -1);
-    newMessagesNotify->sequence = true;
+    // The cache may receive a read receipt after the lookup above. As with an
+    // individual Telegram edit, preserve the current state when applying it.
+    newMessagesNotify->contentUpdate = chatMessage.isEdited;
+    newMessagesNotify->sequence = !chatMessage.isEdited;
 
     std::shared_ptr<DeferNotifyRequest> deferNotifyRequest = std::make_shared<DeferNotifyRequest>();
     deferNotifyRequest->serviceMessage = newMessagesNotify;
