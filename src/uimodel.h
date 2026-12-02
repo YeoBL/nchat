@@ -330,6 +330,10 @@ private:
     int64_t m_NextBadgeSyncMs = -1;
     bool m_HomeFetchAll = false;
     bool m_TerminalActive = true;
+#ifdef __APPLE__
+    int64_t m_NextScreenFocusCheckMs = 0;
+    std::string m_ScreenFocusTerminal;
+#endif
     bool m_DeferInitialChat = false;
     bool m_HistoryInteraction = false;
 

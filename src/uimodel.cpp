@@ -36,6 +36,8 @@
 #include "status.h"
 #include "strutil.h"
 #include "sysutil.h"
+#include "terminalbadge.h"
+#include "terminalfocus.h"
 #include "timeutil.h"
 #include "uidialog.h"
 #include "uiattachmentlistdialog.h"
@@ -84,6 +86,12 @@ static bool HasIdSuffix(const std::string& p_Id, const std::string& p_Suffix)
 UiModel::Impl::Impl(UiModel* p_UiModel)
 {
   m_DeferInitialChat = std::getenv("NCHAT_NO_AUTO_SELECT") != nullptr;
+  // An attached Screen process can be running in an unfocused terminal and
+  // Kitty only reports changes. Wait for focus or actual input on startup.
+  m_TerminalActive = !InGnuScreen();
+#ifdef __APPLE__
+  if (InGnuScreen()) m_ScreenFocusTerminal = ScreenAttachedTty();
+#endif
   m_View = std::make_shared<UiView>(p_UiModel);
   // Initialization reads the (small) state file synchronously, so it is
   // skipped when the poller is disabled; the timer retry covers enabling
@@ -145,6 +153,7 @@ void UiModel::Impl::EnsureDraft()
 
 void UiModel::Impl::AnyUserKeyInput()
 {
+  if (InGnuScreen()) SetTerminalActive(true);
   m_DeferInitialChat = false;
   // set current chat upon any user interaction
   if (SetCurrentChatIndexIfNotSet())
@@ -169,21 +178,19 @@ void UiModel::Impl::TerminalControlPause()
 {
   m_TermLines = LINES;
   m_TermCols = COLS;
-  printf("\033[?1004l"); // disable terminal focus in/out event
-  fflush(stdout);
+  SetTerminalFocusReporting(false);
   endwin();
 }
 
 void UiModel::Impl::TerminalControlResume()
 {
   refresh();
-  printf("\033[?1004h"); // enable terminal focus in/out event
-  fflush(stdout);
   wint_t key = 0;
   while (UiKeyInput::GetWch(&key) != ERR)
   {
     // Discard any remaining input
   }
+  SetTerminalFocusReporting(true);
 
   // check if terminal was resized while controlled by external program
   struct winsize ws;
@@ -1779,7 +1786,8 @@ void UiModel::Impl::MessageHandler(std::shared_ptr<ServiceMessage> p_ServiceMess
 
         if (connectNotify->success)
         {
-          SetStatusOnline(profileId, true);
+          const bool active = !UiConfig::GetBool("online_status_dynamic") || m_TerminalActive;
+          SetStatusOnline(profileId, active);
         }
 
         m_ConnectTime[profileId] = TimeUtil::GetCurrentTimeMSec();
@@ -2689,6 +2697,23 @@ void UiModel::Impl::ProcessTimers()
       }
     }
   }
+
+#ifdef __APPLE__
+  const auto focusCheckMs = SteadyTimeMSec();
+  if (InGnuScreen() && focusCheckMs >= m_NextScreenFocusCheckMs)
+  {
+    m_NextScreenFocusCheckMs = focusCheckMs + 1000;
+    const auto terminal = ScreenAttachedTty();
+    if (terminal != m_ScreenFocusTerminal)
+    {
+      m_ScreenFocusTerminal = terminal;
+      SetTerminalActive(false);
+      // Passthrough modes belong to the outer terminal and are lost when it
+      // changes. The next focus event or keystroke will establish activity.
+      if (!terminal.empty()) SetTerminalFocusReporting(true);
+    }
+  }
+#endif
 
   // The presence poller uses monotonic time internally, so it must not be
   // gated by the wall-clock 200 ms window above (a backwards clock step
