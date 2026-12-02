@@ -16,6 +16,7 @@
 #include "log.h"
 #include "messagecache.h"
 #include "peekdownloads.h"
+#include "terminalfocus.h"
 #include "widgetreplies.h"
 #include "timeutil.h"
 #include "uicolorconfig.h"
@@ -49,8 +50,6 @@ void Ui::Init()
     printf("\033]0;%s\007", m_TerminalTitle.c_str());
   }
 
-  printf("\033[?1004h"); // enable terminal focus in/out event
-
   setlocale(LC_ALL, "");
   initscr();
   noecho();
@@ -64,6 +63,7 @@ void Ui::Init()
   UiColorConfig::Init();
   m_Model->Init();
   m_Controller->Init();
+  SetTerminalFocusReporting(true);
 }
 
 void Ui::Cleanup()
@@ -77,7 +77,7 @@ void Ui::Cleanup()
   wclear(stdscr);
   endwin();
 
-  printf("\033[?1004l"); // disable terminal focus in/out event
+  SetTerminalFocusReporting(false);
 
   if (!m_TerminalTitle.empty())
   {

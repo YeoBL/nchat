@@ -40,7 +40,7 @@ inline std::string KittyBadgeJsonString(const std::string& value)
 }
 
 // Resolve screen's attached terminal afresh: no cached tty after reattachment.
-inline std::string KittyBadgeTty()
+inline std::string ScreenAttachedTty()
 {
   const char* sty = getenv("STY");
   if (!sty || !*sty) return "/dev/tty";
@@ -78,7 +78,7 @@ inline bool SetKittyBadge(bool active)
       std::chrono::steady_clock::now().time_since_epoch().count());
     lastActive = active;
   }
-  const auto tty = KittyBadgeTty();
+  const auto tty = ScreenAttachedTty();
   if (tty.empty()) return false;
   const int fd = open(tty.c_str(), O_WRONLY | O_NONBLOCK | O_NOCTTY);
   if (fd < 0) return false;

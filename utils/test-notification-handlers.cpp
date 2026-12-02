@@ -131,6 +131,13 @@ class PresenceTestProtocol : public HistoricalTestProtocol
 {
 public:
   bool whatsapp = true;
+  std::vector<bool> availability;
+  void SendRequest(std::shared_ptr<RequestMessage> request) override
+  {
+    HistoricalTestProtocol::SendRequest(request);
+    if (request->GetMessageType() == SetStatusRequestType)
+      availability.push_back(std::static_pointer_cast<SetStatusRequest>(request)->isOnline);
+  }
   bool HasFeature(ProtocolFeature feature) const override
   { return whatsapp && feature == FeaturePresenceRequiresOnline; }
   bool IsGroupChat(const std::string&) const override { return false; }
@@ -178,7 +185,12 @@ static void TestPresenceStatus()
   model.m_TerminalActive = false;
   model.MessageHandler(reconnect);
   assert((protocol->requests == std::vector<MessageType>{SetStatusRequestType}));
-  assert(!model.m_TerminalActive); // Background reconnect must not announce us online.
+  assert(!protocol->availability.back());
+  reconnect->isReconnect = false;
+  protocol->requests.clear();
+  model.MessageHandler(reconnect);
+  assert((protocol->requests == std::vector<MessageType>{GetChatsRequestType, GetContactsRequestType, SetStatusRequestType}));
+  assert(!protocol->availability.back()); // First login while in the background is also away.
   model.m_TerminalActive = true;
   UiConfig::SetBool("online_status_dynamic", false);
   auto status = std::make_shared<ReceiveStatusNotify>(profile);
