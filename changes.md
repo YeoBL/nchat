@@ -16,6 +16,12 @@ share an implementation commit. Checks below describe the final integrated
 build, not a claim that every reconstructed intermediate backend snapshot was
 independently runnable. The widget snapshots were independently compiled.
 
+## Terminal focus and WhatsApp phone notifications — 2 December 2026
+
+| Change | Access / effect | Implementation commit | Verification / limits |
+|---|---|---|---|
+| Honor terminal focus under GNU Screen | Automatic with `online_status_dynamic=1`. A Screen session starts inactive until it receives focus or input. Focus loss announces WhatsApp unavailable, which also pauses WhatsApp presence tracking. On macOS nchat restores focus reporting when Screen's attached terminal changes. | [9695135d](https://github.com/YeoBL/nchat/commit/9695135d) | Reproduced dropped focus requests with GNU Screen 5.0.2. Patched requests and focus transitions pass through a real Screen PTY. A production model regression checks initial connection and reconnection while inactive. iPhone notification delivery has yet to be verified with a fresh incoming message. |
+
 ## Read state after WhatsApp message edits — 30 November 2026
 
 | Change | Access / effect | Implementation commit | Verification / limits |
