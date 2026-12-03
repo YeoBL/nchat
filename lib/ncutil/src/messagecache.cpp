@@ -48,6 +48,9 @@ bool MessageCache::m_CacheReadOnly = false;
 static const std::string s_TableContacts = "contacts2";
 static const std::string s_TableChats = "chats2";
 static const std::string s_TableMessages = "messages";
+// Guarded by the cache DB mutex. Keep exact WhatsApp receipts that arrived
+// before their message row, including when a later delivery retries the write.
+static std::deque<std::tuple<std::string, std::string, std::string>> s_EarlyWhatsAppReads;
 
 static std::string SearchFold(const std::string& value)
 {
@@ -126,6 +129,7 @@ void MessageCache::Cleanup()
     m_MessageHandler = nullptr;
     m_Dbs.clear();
     m_SearchIndexed.clear();
+    s_EarlyWhatsAppReads.clear();
   }
 }
 
@@ -1681,6 +1685,12 @@ void MessageCache::PerformRequest(std::shared_ptr<Request> p_Request)
             PerformFetchOneMessage(profileId, chatId, msg.id, previous);
             if (!previous.empty()) CacheUtil::PreserveEditedContent(previous.front(), msg);
           }
+          if (!msg.isRead && !s_EarlyWhatsAppReads.empty() &&
+              std::find(s_EarlyWhatsAppReads.begin(), s_EarlyWhatsAppReads.end(),
+                        std::tie(profileId, chatId, msg.id)) != s_EarlyWhatsAppReads.end())
+          {
+            msg.isRead = true;
+          }
 
           // Fetch already cached message reactions
           Reactions oldReactions;
@@ -2306,6 +2316,19 @@ void MessageCache::PerformRequest(std::shared_ptr<Request> p_Request)
           {
             *m_Dbs[profileId] << "UPDATE " + s_TableMessages + " SET isRead = ? WHERE chatId = ? AND id = ?;" <<
               (int)isRead << chatId << msgId;
+            if (profileId.rfind("WhatsApp", 0) == 0)
+            {
+              const auto key = std::tie(profileId, chatId, msgId);
+              const auto pending = std::find(s_EarlyWhatsAppReads.begin(), s_EarlyWhatsAppReads.end(), key);
+              if (!isRead && pending != s_EarlyWhatsAppReads.end())
+                s_EarlyWhatsAppReads.erase(pending);
+              if (isRead && sqlite3_changes(m_Dbs[profileId]->connection().get()) == 0 &&
+                  pending == s_EarlyWhatsAppReads.end())
+              {
+                if (s_EarlyWhatsAppReads.size() == 1024) s_EarlyWhatsAppReads.pop_front();
+                s_EarlyWhatsAppReads.emplace_back(profileId, chatId, msgId);
+              }
+            }
           }
         }
         catch (const sqlite::sqlite_exception& ex)

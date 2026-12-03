@@ -192,6 +192,35 @@ int main() try
   }
   std::cout << "production edits: nonsequence persistence, repeated edits, replay protection and preserved history boundaries passed\n";
   {
+    const std::string profile = "WhatsAppMd_read_order";
+    MessageCache::AddProfile(profile, false, 1, false, false);
+    auto seen = std::make_shared<NewMessageStatusNotify>(profile);
+    seen->chatId = "chat"; seen->msgId = "edited"; seen->isRead = true;
+    MessageCache::AddFromServiceMessage(profile, seen);
+    auto delivery = std::make_shared<NewMessagesNotify>(profile);
+    delivery->success = true; delivery->chatId = "chat"; delivery->sequence = true;
+    ChatMessage msg;
+    msg.id = "edited"; msg.isOutgoing = false; msg.isRead = false; msg.timeSent = 1000;
+    delivery->chatMessages = {msg};
+    MessageCache::AddFromServiceMessage(profile, delivery);
+    auto edit = std::make_shared<NewMessagesNotify>(*delivery);
+    edit->sequence = false; edit->contentUpdate = true;
+    edit->chatMessages.front().text = "updated";
+    edit->chatMessages.front().isEdited = true;
+    MessageCache::AddFromServiceMessage(profile, edit);
+    auto anotherChat = std::make_shared<NewMessagesNotify>(*delivery);
+    anotherChat->chatId = "other";
+    MessageCache::AddFromServiceMessage(profile, anotherChat);
+    MessageCache::StopWorker();
+    std::vector<ChatMessage> stored;
+    assert(MessageCache::GetOneMessage(profile, "chat", "edited", stored));
+    assert(stored.front().isRead && stored.front().isEdited && stored.front().text == "updated");
+    assert(MessageCache::GetUnreadMessageIds(profile, "chat").empty());
+    assert(MessageCache::GetUnreadMessageIds(profile, "other") == std::vector<std::string>{"edited"});
+    MessageCache::Init();
+  }
+  std::cout << "production cache: an early WhatsApp receipt survives delivery and editing without affecting other chats\n";
+  {
     writer << "INSERT INTO messages(chatId,id,text,timeSent,isOutgoing,isRead) VALUES "
       "('membership-only','j','[Joined]',2000,0,0),('membership-only','l','[Left]',3000,0,0),"
       "('membership-read','r','ordinary read text',1000,0,1),('membership-read','a','[Added Alice]',2000,0,0),"
