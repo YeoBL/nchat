@@ -16,6 +16,12 @@ share an implementation commit. Checks below describe the final integrated
 build, not a claim that every reconstructed intermediate backend snapshot was
 independently runnable. The widget snapshots were independently compiled.
 
+## WhatsApp read updates received before messages — 3 December 2026
+
+| Change | Access / effect | Implementation commit | Verification / limits |
+|---|---|---|---|
+| Preserve early WhatsApp read updates in the cache | Automatic. Keep the latest 1,024 unmatched exact read updates in memory so a later delivery or edit is saved with the correct read flag. Updates are scoped by account, chat and message. | [ddb3daf3](https://github.com/YeoBL/nchat/commit/ddb3daf3) | Reproduced the stale widget cache with the previous build. The same production cache-queue fixture passes with the fix and keeps another chat's message unread. This covers received updates. The separate fallback for missed updates still needs macOS access to WhatsApp's app data. |
+
 ## Terminal focus and WhatsApp phone notifications — 2 December 2026
 
 | Change | Access / effect | Implementation commit | Verification / limits |
