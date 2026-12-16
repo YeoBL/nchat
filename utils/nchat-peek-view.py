@@ -497,13 +497,19 @@ def read_chats(root):
                 profile = database.parent.name
                 setup_contacts(db, root, profile)
                 rows = db.execute("""
+                    WITH latest AS (
+                      SELECT chatId,MAX(CAST(timeSent AS INTEGER)) AS timeSent
+                      FROM messages WHERE chatId IS NOT NULL AND chatId <> ''
+                      GROUP BY chatId
+                    ), chat_ids AS (
+                      SELECT id FROM chats2
+                      UNION
+                      SELECT chatId FROM latest
+                    )
                     SELECT ch.id,COALESCE(NULLIF(c.name,''),ch.id) AS name,
                            COALESCE(latest.timeSent,0) AS timeSent
-                    FROM chats2 ch LEFT JOIN resolved_contacts c ON c.id=ch.id
-                    LEFT JOIN (
-                      SELECT chatId,MAX(CAST(timeSent AS INTEGER)) AS timeSent
-                      FROM messages GROUP BY chatId
-                    ) latest ON latest.chatId=ch.id
+                    FROM chat_ids ch LEFT JOIN resolved_contacts c ON c.id=ch.id
+                    LEFT JOIN latest ON latest.chatId=ch.id
                 """)
                 for row in rows:
                     chats.append(dict(database=str(database.resolve()),profileId=profile,
@@ -599,8 +605,11 @@ def self_test():
                 CREATE TABLE messages(chatId TEXT,id TEXT,senderId TEXT,text TEXT,quotedId TEXT,
                     quotedText TEXT,quotedSender TEXT,fileInfo TEXT,timeSent INT,isOutgoing INT,
                     isRead INT,isEdited INT,isDeleted INT,isPinned INT,reactions BLOB,isSequence INT);
-                INSERT INTO chats2(id) VALUES ('chat');
-                INSERT INTO contacts2(id,name) VALUES ('chat','Sample group'),('100@lid','100');
+                INSERT INTO chats2(id) VALUES ('chat'),('indexed-empty');
+                INSERT INTO contacts2(id,name) VALUES ('chat','Sample group'),('100@lid','100'),
+                    ('history-only','Sample direct chat'),('contact-only','Sample contact');
+                INSERT INTO messages(chatId,id,senderId,text,timeSent,isOutgoing)
+                    VALUES ('history-only','direct','history-only','Cached direct message',999000,0);
             """)
             info = '0,'+b'image-id'.hex()+','+b'/missing-image.png'.hex()+','+b'image/png'.hex()
             db.execute('INSERT INTO messages(chatId,id,senderId,text,quotedText,fileInfo,timeSent,'
@@ -617,7 +626,10 @@ def self_test():
                 INSERT INTO whatsmeow_lid_map VALUES ('100','200');
             """)
         chats = read_chats(root)
-        assert len(chats) == 1 and chats[0]['name'] == 'Sample group'
+        assert [chat['chatId'] for chat in chats] == ['chat', 'history-only', 'indexed-empty']
+        assert chats[0]['name'] == 'Sample group'
+        assert chats[1]['name'] == 'Sample direct chat'
+        assert 'Cached direct message' in read_messages(chats[1],root)[0]['text']
         messages = read_messages(chats[0],root)
         assert len(messages) == 1 and 'Sample Sender' in messages[0]['text']
         assert '(edited)' in messages[0]['text'] and '[deleted]' in messages[0]['text']
