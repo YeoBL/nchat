@@ -1,0 +1,16 @@
+#!/bin/sh
+set -eu
+
+# launchd does not source the interactive shell's PATH.
+export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+export LANG="${LANG:-en_US.UTF-8}"
+cd "$HOME"
+
+# An existing attached or detached session belongs to the user.
+if screen -ls | awk '$1 ~ /^[0-9]+[.]nchat$/ && /\((Attached|Detached|Multi, (attached|detached))\)/ { found=1 } END { exit !found }'; then
+    exit 0
+fi
+
+# -Dm keeps the Screen server in the foreground for launchd. Leave the shell
+# available in this same window when nchat exits.
+exec screen -DmS nchat -t zsh /bin/zsh -c 'NCHAT_NO_AUTO_SELECT=1 nchat "$@"; exec /bin/zsh -l' nchat "$@"
