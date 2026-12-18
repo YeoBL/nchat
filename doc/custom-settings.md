@@ -72,6 +72,23 @@ The menu-bar companion accepts `--history-root /path/to/nchat/history` for a
 nondefault profile location. Account credentials, databases, cached media and
 private drafts must remain outside Git.
 
+### Start nchat at macOS login
+
+The optional `local.nchat.screen` LaunchAgent starts the usual `nchat` command in
+a detached Screen session called `nchat` when you log in to macOS. Attach with
+`screen -r nchat`. The launcher leaves an existing session alone and keeps its
+new Screen window open at a shell if nchat exits.
+
+Run these commands from the repository root when using the default helper
+prefix (`~/.local`).
+
+```sh
+sh utils/install-macos-helpers.sh --only nchat-start
+mkdir -p ~/Library/LaunchAgents
+install -m 644 utils/local.nchat.screen.plist ~/Library/LaunchAgents/local.nchat.screen.plist
+launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/local.nchat.screen.plist
+```
+
 ### Favourite unread messages
 
 The menu-bar icon turns amber while the widget shows unread messages from a

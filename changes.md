@@ -16,6 +16,12 @@ share an implementation commit. Checks below describe the final integrated
 build, not a claim that every reconstructed intermediate backend snapshot was
 independently runnable. The widget snapshots were independently compiled.
 
+## Start nchat in Screen at macOS login
+
+| Change | Access / effect | Implementation commit | Verification / limits |
+|---|---|---|---|
+| Automatic startup in Screen | The installed LaunchAgent starts nchat in a detached Screen session named `nchat` at macOS login. Use `screen -r nchat` to attach. An existing session is reused. | [5b26c7a9](https://github.com/YeoBL/nchat/commit/5b26c7a9) | A separate Screen socket test verified cold startup with the real nchat executable in help mode, duplicate detection and the original window's shell. Live LaunchAgent bootstrap succeeded without changing the existing Screen or nchat process. No reboot or logout was needed for these checks. |
+
 ## WhatsApp read updates received before messages — 3 December 2026
 
 | Change | Access / effect | Implementation commit | Verification / limits |
