@@ -268,6 +268,40 @@ int main() {
       assert(detached ? waFake->lastSent.quotedId != "reference" : waFake->lastSent.quotedId == "reference");
     }
     std::cout << "PASS: explicit native/detached quote probes keep reference sender, separate quote/body and require current-session authentication\n";
+    waFake->expectQuote = false;
+    const std::string group = "1234@g.us";
+    MessageCache::AddMessages(waProfile, group, "", {message});
+    Await([&] { cached.clear(); return MessageCache::GetOneMessage(waProfile, group, "reference", cached); });
+    auto line = [](const std::string& name, const std::string& id) {
+      return StrUtil::StrToHex(name) + " " + StrUtil::StrToHex(id) + "\n"; };
+    auto mentionBody = [&](const std::string& account, const std::string& target, const std::string& value, const std::string& people) {
+      return nonce + "\n" + StrUtil::StrToHex(account) + "\n" + StrUtil::StrToHex(target) + "\n" +
+        StrUtil::StrToHex("reference") + "\n" + StrUtil::StrToHex(value) + "\n" + people; };
+    const std::string greeting = "Hi @[Ann Lee] @[Bo] \xf0\x9f\x8e\x84";
+    const std::string both = line("Ann Lee", "111@lid") + line("Bo", "222@s.whatsapp.net");
+    const int before = waFake->calls, telegramBefore = fake->calls;
+    Write(path(600) + ".mention", mentionBody(waProfile, group, greeting, both));
+    Await([&] { return Read(path(600) + ".result") == "accepted\n"; });
+    assert(waFake->calls == before + 1 && waFake->chat == group && waFake->text == greeting);
+    assert(waFake->lastSent.quotedId.empty() && (waFake->lastSent.mentions ==
+      std::map<std::string, std::string>{{"Ann Lee", "111@lid"}, {"Bo", "222@s.whatsapp.net"}}));
+    Write(path(600) + ".mention", mentionBody(waProfile, group, greeting, both));
+    Await([&] { return access((path(600) + ".mention").c_str(), F_OK) != 0; });
+    assert(waFake->calls == before + 1);
+    int bad = 601;
+    for (const auto& body : {mentionBody(waProfile, group, greeting, ""), mentionBody(waProfile, group, greeting, line("Cy", "333@lid")),
+        mentionBody(waProfile, group, greeting, line("Bo", "x22@lid")), mentionBody(waProfile, group, greeting, line("Bo", "222@g.us")),
+        mentionBody(waProfile, group, greeting, line("Bo", "222")), mentionBody(waProfile, group, greeting, "zz 11\n"),
+        mentionBody(waProfile, group, greeting, line("Bo", "222@lid") + line("Bo", "333@lid")),
+        mentionBody(waProfile, "right-chat", greeting, both), mentionBody(profile, "right-chat", greeting, both)}) {
+      Write(path(bad) + ".mention", body);
+      Await([&] { return Read(path(bad) + ".result") == "rejected\n"; });
+      ++bad;
+    }
+    Write(path(620) + ".request", mentionBody(waProfile, group, greeting, both)); // Plain replies still take no extras.
+    Await([&] { return Read(path(620) + ".result") == "rejected\n"; });
+    assert(waFake->calls == before + 1 && fake->calls == telegramBefore);
+    std::cout << "PASS: group mentions notify exact WhatsApp users once; unknown, malformed, duplicate, private and Telegram targets are rejected\n";
 
   }
   assert(access((dir + "/server").c_str(), F_OK) != 0);

@@ -6,6 +6,7 @@
 #include <codecvt>
 #include <fcntl.h>
 #include <locale>
+#include <map>
 #include <random>
 #include <set>
 #include <sstream>
@@ -40,7 +41,7 @@ public:
         for (const auto& name : FileUtil::ListDirNames(m_Dir))
         {
           if (m_Stop) break;
-          if (!((name.size() == 38 && name.substr(32) == ".quote") || (name.size() == 40 && name.substr(32) == ".request") ||
+          if (!((name.size() == 38 && name.substr(32) == ".quote") || (name.size() == 40 && (name.substr(32) == ".request" || name.substr(32) == ".mention")) ||
                 (name.size() == 37 && (name.substr(32) == ".read" || name.substr(32) == ".poll" || name.substr(32) == ".vote"))) ||
               name.substr(0, 32).find_first_not_of("0123456789abcdef") != std::string::npos) continue;
           Process(m_Dir + "/" + name);
@@ -74,6 +75,7 @@ private:
   void Process(const std::string& path)
   {
     const bool quote = path.size() >= 6 && path.substr(path.size() - 6) == ".quote";
+    const bool mention = path.size() >= 8 && path.substr(path.size() - 8) == ".mention";
     const bool markRead = path.size() >= 5 && path.substr(path.size() - 5) == ".read";
     const bool poll = path.size() >= 5 && path.substr(path.size() - 5) == ".poll";
     const bool vote = path.size() >= 5 && path.substr(path.size() - 5) == ".vote";
@@ -101,8 +103,31 @@ private:
       field = StrUtil::StrFromHex(field);
       if (field.find('\0') != std::string::npos) { reject(); return; }
     }
+    // ".mention" adds one "hex(name) hex(user id)" line per person to notify.
+    std::map<std::string, std::string> mentions;
+    if (mention)
+    {
+      while (std::getline(input, extra))
+      {
+        const size_t gap = extra.find(' ');
+        const std::string name = extra.substr(0, gap);
+        const std::string user = gap == std::string::npos ? "" : extra.substr(gap + 1);
+        for (const auto& value : {name, user})
+          if (value.empty() || value.size() % 2 || value.find_first_not_of("0123456789abcdefABCDEF") != std::string::npos)
+            { reject(); return; }
+        const std::string label = StrUtil::StrFromHex(name), id = StrUtil::StrFromHex(user);
+        const size_t at = id.find('@');
+        if (label.find_first_of(std::string("\0\r\n[]", 5)) != std::string::npos ||
+            at == 0 || at == std::string::npos || id.find_first_not_of("0123456789") != at ||
+            (id.substr(at) != "@lid" && id.substr(at) != "@s.whatsapp.net") ||
+            fields[3].find("@[" + label + "]") == std::string::npos ||
+            mentions.size() >= 50 || !mentions.emplace(label, id).second) { reject(); return; }
+      }
+      if (mentions.empty() || fields[0].rfind("WhatsAppMd_", 0) != 0 ||
+          fields[1].size() < 6 || fields[1].substr(fields[1].size() - 5) != "@g.us") { reject(); return; }
+    }
     bool detached = false;
-    if (std::getline(input, extra))
+    if (!mention && std::getline(input, extra))
     {
       detached = quote && extra == "detached";
       if (!detached || std::getline(input, extra)) { reject(); return; }
@@ -235,6 +260,7 @@ private:
     }
     auto request = std::make_shared<SendMessageRequest>();
     request->chatId = fields[1];
+    request->chatMessage.mentions = std::move(mentions);
     request->chatMessage.text = quote ? fields[3].substr(quoteEnd + 1) : fields[3];
     if (quote)
     {
