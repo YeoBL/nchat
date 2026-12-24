@@ -137,6 +137,7 @@ private:
     std::vector<std::string>& GetMessageVec(const std::string& p_ProfileId, const std::string& p_ChatId);
     int& GetMessageOffset(const std::string& p_ProfileId, const std::string& p_ChatId);
 
+    bool AnnounceOnline(const std::string& p_ProfileId);
     void SetStatusOnline(const std::string& p_ProfileId, bool p_IsOnline);
     void RequestContacts();
     int GetScreenWidth();

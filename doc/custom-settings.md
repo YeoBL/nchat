@@ -192,6 +192,15 @@ WhatsApp samples come from presence subscriptions, so WhatsApp data only
 flows while this installation is online (see `online_status_share`). The
 files stay on this machine and are never uploaded.
 
+`presence_keep_available=1` (the default) keeps WhatsApp announced available
+while nchat is unfocused or running in a detached Screen, so WhatsApp history
+keeps flowing. Telegram still follows `online_status_dynamic`. The cost is that
+WhatsApp can hold back phone notifications while this installation is
+available, and contacts can see you online whenever nchat runs. Set
+`presence_keep_available=0` to let WhatsApp follow terminal focus again, which
+limits WhatsApp history to focused periods. Quitting nchat still announces
+offline.
+
 ### Latest reported status screen
 
 Run `nchat-presence` or `nchat-presence current` for one row per person, with
