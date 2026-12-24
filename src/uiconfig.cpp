@@ -63,6 +63,7 @@ void UiConfig::Init()
     { "online_status_dynamic", "1" },
     { "phone_number_indicator", "" },
     { "pinned_indicator", "\xe2\x9a\xb2" },
+    { "presence_keep_available", "1" },
     { "presence_poll_count", "50" },
     { "presence_poll_enabled", "1" },
     { "presence_poll_fast_interval", "5" },

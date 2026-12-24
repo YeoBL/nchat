@@ -1765,8 +1765,7 @@ void UiModel::Impl::MessageHandler(std::shared_ptr<ServiceMessage> p_ServiceMess
         {
           if (connectNotify->success)
           {
-            const bool active = !UiConfig::GetBool("online_status_dynamic") || m_TerminalActive;
-            SetStatusOnline(profileId, active);
+            SetStatusOnline(profileId, AnnounceOnline(profileId));
           }
           break;
         }
@@ -1786,8 +1785,7 @@ void UiModel::Impl::MessageHandler(std::shared_ptr<ServiceMessage> p_ServiceMess
 
         if (connectNotify->success)
         {
-          const bool active = !UiConfig::GetBool("online_status_dynamic") || m_TerminalActive;
-          SetStatusOnline(profileId, active);
+          SetStatusOnline(profileId, AnnounceOnline(profileId));
         }
 
         m_ConnectTime[profileId] = TimeUtil::GetCurrentTimeMSec();
@@ -3475,6 +3473,17 @@ void UiModel::Impl::ProtocolSetCurrentChat()
   }
 }
 
+bool UiModel::Impl::AnnounceOnline(const std::string& p_ProfileId)
+{
+  // WhatsApp only delivers contact presence to an installation announced
+  // available, so presence history needs it to stay available while nchat is
+  // unfocused. This can hold back phone notifications; presence_keep_available=0
+  // restores focus-following availability. Quitting still announces offline.
+  return !UiConfig::GetBool("online_status_dynamic") || m_TerminalActive ||
+    (UiConfig::GetBool("presence_keep_available") &&
+     HasProtocolFeature(p_ProfileId, FeaturePresenceRequiresOnline));
+}
+
 void UiModel::Impl::SetStatusOnline(const std::string& p_ProfileId, bool p_IsOnline)
 {
   static const bool onlineStatusShare = UiConfig::GetBool("online_status_share");
@@ -3818,7 +3827,7 @@ void UiModel::Impl::SetTerminalActive(bool p_TerminalActive)
       for (auto& protocol : m_Protocols)
       {
         const std::string& profileId = protocol.first;
-        SetStatusOnline(profileId, m_TerminalActive);
+        SetStatusOnline(profileId, AnnounceOnline(profileId));
       }
     }
 

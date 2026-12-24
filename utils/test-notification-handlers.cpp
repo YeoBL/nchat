@@ -182,6 +182,7 @@ static void TestPresenceStatus()
   assert((protocol->requests == std::vector<MessageType>{SetStatusRequestType, GetStatusRequestType}));
   // No all-chat/contact refetch or read request on automatic reconnect.
   protocol->requests.clear();
+  UiConfig::SetBool("presence_keep_available", false);
   model.m_TerminalActive = false;
   model.MessageHandler(reconnect);
   assert((protocol->requests == std::vector<MessageType>{SetStatusRequestType}));
@@ -191,6 +192,21 @@ static void TestPresenceStatus()
   model.MessageHandler(reconnect);
   assert((protocol->requests == std::vector<MessageType>{GetChatsRequestType, GetContactsRequestType, SetStatusRequestType}));
   assert(!protocol->availability.back()); // First login while in the background is also away.
+  // Presence history keeps WhatsApp available in the background: it only
+  // receives contact presence while announced available.
+  UiConfig::SetBool("presence_keep_available", true);
+  reconnect->isReconnect = true;
+  model.MessageHandler(reconnect);
+  assert(protocol->availability.back());
+  model.m_TerminalActive = true;
+  model.SetTerminalActive(false); // Focus loss keeps WhatsApp available.
+  assert(protocol->availability.back());
+  protocol->whatsapp = false; // Telegram still follows focus.
+  model.SetTerminalActive(true);
+  model.SetTerminalActive(false);
+  assert(!protocol->availability.back());
+  protocol->whatsapp = true;
+  reconnect->isReconnect = false;
   model.m_TerminalActive = true;
   UiConfig::SetBool("online_status_dynamic", false);
   auto status = std::make_shared<ReceiveStatusNotify>(profile);
