@@ -7,10 +7,12 @@
 
 #pragma once
 
+#include <map>
 #include <mutex>
 #include <set>
 #include <stack>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -138,6 +140,8 @@ private:
     int& GetMessageOffset(const std::string& p_ProfileId, const std::string& p_ChatId);
 
     bool AnnounceOnline(const std::string& p_ProfileId);
+    void ExpireTyping(int64_t p_SteadyNowMs);
+    bool ClearTyping(const std::string& p_ProfileId, const std::string& p_ChatId, const std::string& p_UserId);
     void SetStatusOnline(const std::string& p_ProfileId, bool p_IsOnline);
     void RequestContacts();
     int GetScreenWidth();
@@ -302,6 +306,9 @@ private:
     std::unordered_map<std::string, std::unordered_map<std::string, int>> m_EntryPosCleared;
 
     std::unordered_map<std::string, std::unordered_map<std::string, std::set<std::string>>> m_UsersTyping;
+    // Steady time of each user's latest typing event; stale entries expire.
+    std::map<std::tuple<std::string, std::string, std::string>, int64_t> m_TypingSeenMs;
+    int64_t m_NextTypingExpiryMs = 0;
     std::unordered_map<std::string, std::unordered_map<std::string, bool>> m_UserOnline;
     std::unordered_map<std::string, std::unordered_map<std::string, int64_t>> m_UserTimeSeen;
     std::unordered_map<std::string, std::unordered_map<std::string, bool>> m_UserRecently;

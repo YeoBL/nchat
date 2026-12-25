@@ -1893,6 +1893,18 @@ void UiModel::Impl::MessageHandler(std::shared_ptr<ServiceMessage> p_ServiceMess
           std::string& oldestMessageId = m_OldestMessageId[profileId][chatId];
           int64_t& oldestMessageTime = m_OldestMessageTime[profileId][chatId];
 
+          if (!historical && !newMessagesNotify->cached)
+          {
+            // A sent message ends its sender's typing; WhatsApp often omits
+            // the explicit paused event.
+            bool typingCleared = false;
+            for (const auto& incoming : chatMessages)
+            {
+              if (!incoming.isOutgoing) typingCleared |= ClearTyping(profileId, chatId, incoming.senderId);
+            }
+            if (typingCleared) UpdateStatus();
+          }
+
           std::set<std::string> deletionCandidates;
           for (const auto& incoming : chatMessages)
           {
@@ -2268,10 +2280,11 @@ void UiModel::Impl::MessageHandler(std::shared_ptr<ServiceMessage> p_ServiceMess
         if (isTyping)
         {
           m_UsersTyping[profileId][chatId].insert(userId);
+          m_TypingSeenMs[std::make_tuple(profileId, chatId, userId)] = SteadyTimeMSec();
         }
         else
         {
-          m_UsersTyping[profileId][chatId].erase(userId);
+          ClearTyping(profileId, chatId, userId);
         }
         UpdateStatus();
       }
@@ -2712,6 +2725,15 @@ void UiModel::Impl::ProcessTimers()
     }
   }
 #endif
+
+  {
+    const int64_t steadyNowMs = SteadyTimeMSec();
+    if (steadyNowMs >= m_NextTypingExpiryMs)
+    {
+      m_NextTypingExpiryMs = steadyNowMs + 1000;
+      ExpireTyping(steadyNowMs);
+    }
+  }
 
   // The presence poller uses monotonic time internally, so it must not be
   // gated by the wall-clock 200 ms window above (a backwards clock step
@@ -3471,6 +3493,33 @@ void UiModel::Impl::ProtocolSetCurrentChat()
     LOG_TRACE("notify current chat %s", chatId.c_str());
     SendProtocolRequest(profileId, setCurrentChatRequest);
   }
+}
+
+void UiModel::Impl::ExpireTyping(int64_t p_SteadyNowMs)
+{
+  // Typing events are refreshed while someone keeps typing; a missed stop
+  // event must not leave an indicator stuck, so expire stale entries.
+  static const int64_t typingExpiryMs = 20000;
+  std::vector<std::tuple<std::string, std::string, std::string>> expired;
+  for (const auto& seen : m_TypingSeenMs)
+  {
+    if (p_SteadyNowMs - seen.second >= typingExpiryMs) expired.push_back(seen.first);
+  }
+  for (const auto& key : expired)
+  {
+    ClearTyping(std::get<0>(key), std::get<1>(key), std::get<2>(key));
+  }
+  if (!expired.empty()) UpdateStatus();
+}
+
+bool UiModel::Impl::ClearTyping(const std::string& p_ProfileId, const std::string& p_ChatId,
+                                const std::string& p_UserId)
+{
+  m_TypingSeenMs.erase(std::make_tuple(p_ProfileId, p_ChatId, p_UserId));
+  auto profileIt = m_UsersTyping.find(p_ProfileId);
+  if (profileIt == m_UsersTyping.end()) return false;
+  auto chatIt = profileIt->second.find(p_ChatId);
+  return (chatIt != profileIt->second.end()) && (chatIt->second.erase(p_UserId) > 0);
 }
 
 bool UiModel::Impl::AnnounceOnline(const std::string& p_ProfileId)
