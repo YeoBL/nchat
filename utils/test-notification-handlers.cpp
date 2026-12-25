@@ -760,6 +760,34 @@ static void TestHistoryEmojiRendering(const std::string& root, const std::string
   std::cout << "PASS: " << fixture << " draws stable emoji cells through content changes and scrolling, with intact flag/wrap boundaries\n";
 }
 
+static void TestTypingExpiry()
+{
+  const std::string profile = "WhatsAppMd_typing_test", chat = "15550003@s.whatsapp.net";
+  UiModel::Impl model(nullptr);
+  model.m_ChatInfos[profile][chat].id = chat;
+  auto typing = std::make_shared<ReceiveTypingNotify>(profile);
+  typing->chatId = chat; typing->userId = chat; typing->isTyping = true;
+  model.MessageHandler(typing);
+  assert(model.GetChatStatus(profile, chat).find("typing") != std::string::npos);
+  model.m_ConnectTime[profile] = 1;
+  auto event = std::make_shared<NewMessagesNotify>(profile);
+  event->success = true; event->chatId = chat;
+  ChatMessage message;
+  message.id = "typing-msg"; message.senderId = chat; message.text = "hi";
+  message.timeSent = 200; message.isOutgoing = false;
+  event->chatMessages.push_back(message);
+  model.MessageHandler(event);
+  assert(model.GetChatStatus(profile, chat).find("typing") == std::string::npos); // Message ends typing.
+  model.MessageHandler(typing);
+  const int64_t seen = model.m_TypingSeenMs.begin()->second;
+  model.ExpireTyping(seen + 19000);
+  assert(model.GetChatStatus(profile, chat).find("typing") != std::string::npos); // Still fresh.
+  model.ExpireTyping(seen + 20000);
+  assert(model.GetChatStatus(profile, chat).find("typing") == std::string::npos); // Missed stop expires.
+  assert(model.m_TypingSeenMs.empty());
+  std::cout << "PASS: typing indicators clear on the sender's message and expire after a missed stop event\n";
+}
+
 int main(int argc, char** argv)
 {
   assert(argc == 2 || argc == 3);
@@ -779,6 +807,7 @@ int main(int argc, char** argv)
   TestPresenceStatus();
   TestPresencePollModel();
   TestPairedPresencePoll();
+  TestTypingExpiry();
   {
     UiModel::Impl model(nullptr);
     const std::string profile = "WhatsAppMd_live_group_names", chat = "12030004@g.us";
