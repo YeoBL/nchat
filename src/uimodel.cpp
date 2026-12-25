@@ -530,7 +530,7 @@ void UiModel::Impl::EntryKeyHandler(wint_t p_Key)
 
     SetTyping(profileId, chatId, true);
   }
-  else if (StrUtil::IsValidTextKey(p_Key))
+  else if (UiKeyConfig::IsTextKey(p_Key))
   {
     entryStr.insert(entryPos++, 1, p_Key);
     if (p_Key > 0xff)

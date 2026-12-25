@@ -276,53 +276,5 @@ void UiHelpView::AppendHelpItem(const std::string& p_Func, const std::string& p_
 
 std::string UiHelpView::GetKeyDisplay(const std::string& p_Func)
 {
-  if (p_Func == "abc") return "abc";
-
-  const std::string keyName = UiKeyConfig::GetStr(p_Func);
-  if ((keyName.size() == 9) && (keyName >= "KEY_CTRLA") && (keyName <= "KEY_CTRLZ"))
-  {
-    return "^" + keyName.substr(8, 1);
-  }
-  else if (std::count(keyName.begin(), keyName.end(), '\\') == 2)
-  {
-    const std::string keyStr = StrUtil::StrFromOct(keyName);
-    if ((keyStr.size() == 2) && (keyStr.at(0) == '\33') && StrUtil::IsValidTextKey(keyStr.at(1)))
-    {
-      return "M-" + keyStr.substr(1);
-    }
-  }
-  else if (keyName == "KEY_RETURN")
-  {
-    return "\xe2\x8f\x8e";
-  }
-  else if (keyName == "KEY_TAB")
-  {
-    return "Tab";
-  }
-  else if (keyName == "KEY_BTAB")
-  {
-    return "STab";
-  }
-  else if (keyName == "KEY_UP")
-  {
-    return "\xe2\x86\x91";
-  }
-  else if (keyName == "KEY_DOWN")
-  {
-    return "\xe2\x86\x93";
-  }
-  else if (keyName == "KEY_LEFT")
-  {
-    return "\xe2\x86\x90";
-  }
-  else if (keyName == "KEY_RIGHT")
-  {
-    return "\xe2\x86\x92";
-  }
-  else if (keyName == "KEY_BACKSPACE")
-  {
-    return "\xe2\x8c\xab";
-  }
-
-  return "";
+  return UiKeyConfig::GetKeyDisplay(p_Func);
 }

@@ -155,7 +155,7 @@ void UiListDialog::KeyHandler(wint_t p_Key)
       UpdateFooter();
     }
   }
-  else if (StrUtil::IsValidTextKey(p_Key))
+  else if (UiKeyConfig::IsTextKey(p_Key))
   {
     m_FilterStr += p_Key;
     UpdateList();

@@ -1,0 +1,290 @@
+// Offline keyboard and interface UX checks, linked with the built nchat target
+// objects except main.cpp.o and uicontroller.cpp.o. Input is scripted; the fake
+// protocol never contacts a chat service.
+#include <cassert>
+#include <chrono>
+#include <clocale>
+#include <cstdio>
+#include <deque>
+#include <fstream>
+#include <iostream>
+#include <thread>
+
+#include <ncurses.h>
+#include <unistd.h>
+
+#include "appconfig.h"
+#include "fileutil.h"
+#include "messagecache.h"
+#include "protocolutil.h"
+#include "strutil.h"
+#include "uicolorconfig.h"
+#include "uiconfig.h"
+#include "uicontroller.h"
+#include "uikeyconfig.h"
+#include "uimodel.h"
+#include "uiview.h"
+
+namespace {
+const std::string Profile = "Telegram_offline_ux_test";
+struct Step { std::string screen; wint_t key; };
+std::deque<Step> input;
+int waits = 0;
+
+// Screen contents as UTF-8, one line per terminal row.
+std::string ScreenText()
+{
+  std::wstring text;
+  for (int y = 0; y < LINES; ++y)
+  {
+    for (int x = 0; x < COLS; ++x)
+    {
+      cchar_t cell;
+      wchar_t wch[CCHARW_MAX + 1] = { 0 };
+      attr_t attrs = 0;
+      short pair = 0;
+      if ((mvwin_wch(curscr, y, x, &cell) != ERR) &&
+          (getcchar(&cell, wch, &attrs, &pair, nullptr) != ERR) && (wch[0] != 0))
+      {
+        text += wch[0];
+      }
+      else
+      {
+        text += L' ';
+      }
+    }
+    text += L'\n';
+  }
+  return StrUtil::ToString(text);
+}
+
+std::string Row(int p_Y)
+{
+  const std::string text = ScreenText();
+  size_t start = 0;
+  for (int y = 0; y < p_Y; ++y) start = text.find('\n', start) + 1;
+  return text.substr(start, text.find('\n', start) - start);
+}
+
+bool OnScreen(const std::string& p_Text) { return ScreenText().find(p_Text) != std::string::npos; }
+
+void Key(const std::string& screen, const std::string& name)
+{
+  input.push_back({ screen, static_cast<wint_t>(UiKeyConfig::GetKey(name)) });
+}
+
+void RawKey(const std::string& screen, wint_t key) { input.push_back({ screen, key }); }
+
+struct FakeProtocol : Protocol
+{
+  std::vector<std::shared_ptr<RequestMessage>> requests;
+  std::string profile = Profile;
+  std::string GetProfileId() const override { return profile; }
+  std::string GetProfileDisplayName() const override { return ""; }
+  bool HasFeature(ProtocolFeature) const override { return false; }
+  bool IsGroupChat(const std::string&) const override { return false; }
+  std::string GetSelfId() const override { return "self"; }
+  bool SetupProfile(const std::string&, std::string&) override { return false; }
+  bool LoadProfile(const std::string&, const std::string&) override { return false; }
+  bool CloseProfile() override { return true; }
+  bool Login() override { return false; }
+  bool Logout() override { return true; }
+  void SetMessageHandler(const std::function<void(std::shared_ptr<ServiceMessage>)>&) override {}
+  void SendRequest(std::shared_ptr<RequestMessage> request) override { requests.push_back(request); }
+  int Count(MessageType p_Type) const
+  {
+    int count = 0;
+    for (const auto& request : requests) count += (request->GetMessageType() == p_Type);
+    return count;
+  }
+};
+
+ChatMessage Message(const std::string& p_Id, const std::string& p_Sender, const std::string& p_Text,
+                    int64_t p_Time, bool p_IsRead, bool p_IsOutgoing = false)
+{
+  ChatMessage message;
+  message.id = p_Id;
+  message.senderId = p_Sender;
+  message.text = p_Text;
+  message.timeSent = p_Time;
+  message.isRead = p_IsRead;
+  message.isOutgoing = p_IsOutgoing;
+  return message;
+}
+
+void Populate(UiModel& model, const std::shared_ptr<FakeProtocol>& protocol)
+{
+  model.AddProtocol(protocol);
+  model.Init();
+  auto contacts = std::make_shared<NewContactsNotify>(protocol->profile);
+  for (const auto& id : { "alpha", "beta" })
+  {
+    ContactInfo contact;
+    contact.id = id;
+    contact.name = std::string("Test ") + id;
+    contacts->contactInfos.push_back(contact);
+  }
+  model.MessageHandler(contacts);
+  auto chats = std::make_shared<NewChatsNotify>(protocol->profile);
+  chats->success = true;
+  for (const auto& id : { "alpha", "beta" })
+  {
+    ChatInfo chat;
+    chat.id = id;
+    chat.lastMessageTime = std::string(id) == "alpha" ? 2000 : 1000;
+    chats->chatInfos.push_back(chat);
+  }
+  model.MessageHandler(chats);
+  auto messages = std::make_shared<NewMessagesNotify>(protocol->profile);
+  messages->success = true;
+  messages->chatId = "alpha";
+  messages->cached = true;
+  messages->chatMessages = { Message("m1", "alpha", "First synthetic message", 1000, true),
+                             Message("m2", "self", "Second synthetic message", 2000, true, true) };
+  model.MessageHandler(messages);
+}
+
+std::wstring Entry(UiModel& model) { return model.GetEntryStrLocked(); }
+void Type(UiModel& model, const std::wstring& text)
+{
+  for (const auto c : text) model.KeyHandler(c);
+}
+void Draw(UiModel& model)
+{
+  model.GetImpl().UpdateHelp();
+  model.GetImpl().m_View->Draw();
+}
+
+void TestKeyDisplay()
+{
+  assert(UiKeyConfig::GetKeyNameDisplay("KEY_F2") == "F2");
+  assert(UiKeyConfig::GetKeyNameDisplay("KEY_F12") == "F12");
+  assert(UiKeyConfig::GetKeyNameDisplay("KEY_CTRLX") == "^X");
+  assert(UiKeyConfig::GetKeyNameDisplay("KEY_HOME") == "Home");
+  assert(UiKeyConfig::GetKeyNameDisplay("KEY_NONE").empty());
+#if defined(__APPLE__)
+  assert(UiKeyConfig::GetKeyNameDisplay("\\33\\163") == "\xe2\x8c\xa5S");             // ⌥S
+  assert(UiKeyConfig::GetKeyNameDisplay("\\33\\123") == "\xe2\x8c\xa5\xe2\x87\xa7S"); // ⌥⇧S
+  assert(UiKeyConfig::GetKeyNameDisplay("\\33\\57") == "\xe2\x8c\xa5/");              // ⌥/
+#endif
+  assert(UiKeyConfig::GetKeyDisplay("client_actions") == "F2");
+}
+
+void TestTextKeys()
+{
+  assert(UiKeyConfig::IsTextKey('a'));
+  assert(UiKeyConfig::IsTextKey(0x4e2d));  // CJK text stays typeable
+  assert(UiKeyConfig::IsTextKey(0x1f600)); // emoji
+  assert(!UiKeyConfig::IsTextKey(27));
+  assert(!UiKeyConfig::IsTextKey(UiKeyConfig::GetOffsettedKeyCode(KEY_F(7), true)));
+  assert(!UiKeyConfig::IsTextKey(UiKeyConfig::GetKey("react"))); // reserved Alt sequence
+}
+
+void TestUnboundKeysAreIgnored(UiModel& model)
+{
+  model.KeyHandler(UiKeyConfig::GetOffsettedKeyCode(KEY_F(9), true));
+  model.KeyHandler(UiKeyConfig::GetOffsettedKeyCode(KEY_IC, true));
+  assert(Entry(model).empty());
+  Type(model, L"hi");
+  assert(Entry(model) == L"hi");
+  model.KeyHandler(UiKeyConfig::GetOffsettedKeyCode(KEY_F(11), true));
+  assert(Entry(model) == L"hi");
+  model.KeyHandler(UiKeyConfig::GetKey("cancel"));
+  assert(Entry(model).empty());
+  model.KeyHandler(UiKeyConfig::GetKey("cancel")); // restore, then clear for later tests
+  model.KeyHandler(UiKeyConfig::GetKey("cancel"));
+}
+
+void TestHelpShowsFunctionKeys(UiModel& model)
+{
+  Draw(model);
+  // All help pages together must mention the fork's F-key panels.
+  std::string pages;
+  for (int i = 0; i < 12; ++i)
+  {
+    pages += Row(LINES - 1) + "\n";
+    model.KeyHandler(UiKeyConfig::GetKey("other_commands_help"));
+    Draw(model);
+  }
+  assert(pages.find("F2 ") != std::string::npos);
+  assert(pages.find("F3 ") != std::string::npos);
+  assert(pages.find("F6 ") != std::string::npos);
+}
+}
+
+UiController::UiController() {}
+UiController::~UiController() {}
+void UiController::Init() {}
+void UiController::Cleanup() {}
+wint_t UiController::GetKey(int)
+{
+  assert(!input.empty() && "Dialog requested unexpected input");
+  const auto& next = input.front();
+  if (!next.screen.empty() && !OnScreen(next.screen))
+  {
+    if (++waits > 1000)
+    {
+      std::cerr << "Missing screen text: " << next.screen << "\n" << ScreenText();
+      std::abort();
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    return 0;
+  }
+  waits = 0;
+  const auto key = next.key;
+  input.pop_front();
+  return key;
+}
+
+int main()
+{
+  std::setlocale(LC_ALL, "");
+  char temp[] = "/tmp/nchat-ux.XXXXXX";
+  const auto root = mkdtemp(temp);
+  assert(root);
+  FileUtil::SetApplicationDir(root);
+  FileUtil::InitTempDir();
+  setenv("NCHAT_NO_AUTO_SELECT", "1", 1);
+  {
+    std::ofstream config(std::string(root) + "/ui.conf");
+    config << "thumbnail_command=/usr/bin/true\n";
+  }
+  AppConfig::Init();
+  UiConfig::Init();
+  UiConfig::SetBool("desktop_notify_enabled", false);
+  UiConfig::SetBool("terminal_bell_active", false);
+  UiConfig::SetBool("terminal_bell_inactive", false);
+  UiConfig::SetBool("typing_status_share", false);
+  UiConfig::SetNum("presence_poll_enabled", 0);
+  MessageCache::Init();
+  MessageCache::AddProfile(Profile, false, 1, false, false);
+
+  FILE* output = tmpfile();
+  FILE* source = tmpfile();
+  assert(output && source);
+  SCREEN* terminal = newterm("xterm-256color", output, source);
+  assert(terminal);
+  set_term(terminal);
+  assert(resizeterm(40, 160) != ERR);
+  UiColorConfig::Init();
+  UiKeyConfig::Init(false);
+
+  TestKeyDisplay();
+  TestTextKeys();
+  {
+    auto protocol = std::make_shared<FakeProtocol>();
+    UiModel model;
+    Populate(model, protocol);
+    TestUnboundKeysAreIgnored(model);
+    TestHelpShowsFunctionKeys(model);
+    model.Cleanup();
+  }
+
+  endwin();
+  delscreen(terminal);
+  MessageCache::Cleanup();
+  std::string cleanup = std::string("rm -rf '") + root + "'";
+  assert(system(cleanup.c_str()) == 0);
+  std::cout << "ux tests passed\n";
+  return 0;
+}

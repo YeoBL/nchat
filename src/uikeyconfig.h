@@ -22,12 +22,20 @@ public:
   static std::string GetKeyName(int p_KeyCode);
   static int GetOffsettedKeyCode(int p_KeyCode, bool p_IsFunctionKey);
   static std::map<std::string, std::string> GetMap();
+  // True for keys that may be typed as text. Function keys and the private
+  // codes reserved for Alt/Option sequences are commands, never characters.
+  static bool IsTextKey(int p_Key);
+  // Short user-facing name of the key bound to an action, e.g. "F2", "^X" or
+  // "⌥S". Empty when the action is unbound or its key has no short name.
+  static std::string GetKeyDisplay(const std::string& p_Func);
+  static std::string GetKeyNameDisplay(const std::string& p_KeyName);
 
 private:
   static void InitKeyCodes(bool p_MapKeys);
   static int GetOffsettedKeyCode(int p_KeyCode);
   static int GetVirtualKeyCodeFromOct(const std::string& p_KeyOct);
   static int ReserveVirtualKeyCode();
+  static int& NextVirtualKeyCode();
   static int GetFunctionKeyOffset();
   static void DetectConflicts();
 

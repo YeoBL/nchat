@@ -182,7 +182,7 @@ private:
     }
     else if (key == UiKeyConfig::GetKey("up") || key == UiKeyConfig::GetKey("down"))
       m_Pos = MoveFieldLine(m_Entry, std::max(1, m_W - 1), m_Pos, key == UiKeyConfig::GetKey("down"));
-    else if (StrUtil::IsValidTextKey(key)) m_Entry.insert(m_Pos++, 1, key);
+    else if (UiKeyConfig::IsTextKey(key)) m_Entry.insert(m_Pos++, 1, key);
   }
 
   void Draw()

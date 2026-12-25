@@ -28,6 +28,7 @@ void UiKeyConfig::InitKeyCodes(bool p_MapKeys)
   m_KeyCodes = std::map<std::string, int>({
     // additional keys
     { "KEY_TAB", keyCodeTab },
+    { "KEY_ESC", 27 },
     { "KEY_SPACE", keyCodeSpace },
     { "KEY_RETURN", keyCodeReturn },
     { "KEY_NONE", -1 },
@@ -394,14 +395,94 @@ int UiKeyConfig::GetVirtualKeyCodeFromOct(const std::string& p_KeyOct)
   }
 }
 
-int UiKeyConfig::ReserveVirtualKeyCode()
+int& UiKeyConfig::NextVirtualKeyCode()
 {
   // Using Unicode's first Private Use Area (U+E000–U+F8FF) and starting at a
   // code point currently not identified as used by any vendor in
   // https://en.wikipedia.org/wiki/Private_Use_Areas
   // (side-note: wchar_t is UTF-32 on Linux/Mac, i.e. equal to Unicode code points.)
   static int keyCode = 0xF300;
-  return keyCode++;
+  return keyCode;
+}
+
+int UiKeyConfig::ReserveVirtualKeyCode()
+{
+  return NextVirtualKeyCode()++;
+}
+
+bool UiKeyConfig::IsTextKey(int p_Key)
+{
+  if (p_Key < 0x20) return false;
+  if (p_Key == 0x7f) return false;
+  if (p_Key >= GetFunctionKeyOffset()) return false;
+  if ((p_Key >= 0xF300) && (p_Key < NextVirtualKeyCode())) return false;
+  return true;
+}
+
+std::string UiKeyConfig::GetKeyDisplay(const std::string& p_Func)
+{
+  if (p_Func == "abc") return "abc";
+
+  return GetKeyNameDisplay(GetStr(p_Func));
+}
+
+std::string UiKeyConfig::GetKeyNameDisplay(const std::string& p_KeyName)
+{
+  static const std::map<std::string, std::string> s_Names =
+  {
+    { "KEY_RETURN", "\xe2\x8f\x8e" }, // ⏎
+    { "KEY_TAB", "Tab" },
+    { "KEY_BTAB", "\xe2\x87\xa7Tab" }, // ⇧Tab
+    { "KEY_UP", "\xe2\x86\x91" }, // ↑
+    { "KEY_DOWN", "\xe2\x86\x93" }, // ↓
+    { "KEY_LEFT", "\xe2\x86\x90" }, // ←
+    { "KEY_RIGHT", "\xe2\x86\x92" }, // →
+    { "KEY_BACKSPACE", "\xe2\x8c\xab" }, // ⌫
+    { "KEY_ALT_BACKSPACE", "\xe2\x8c\xab" }, // ⌫
+    { "KEY_DC", "Del" },
+    { "KEY_HOME", "Home" },
+    { "KEY_END", "End" },
+    { "KEY_PPAGE", "PgUp" },
+    { "KEY_NPAGE", "PgDn" },
+    { "KEY_ESC", "Esc" },
+  };
+
+  auto it = s_Names.find(p_KeyName);
+  if (it != s_Names.end()) return it->second;
+
+  if ((p_KeyName.size() == 9) && (p_KeyName >= "KEY_CTRLA") && (p_KeyName <= "KEY_CTRLZ"))
+  {
+    return "^" + p_KeyName.substr(8, 1);
+  }
+
+  if ((p_KeyName.size() >= 5) && (p_KeyName.compare(0, 5, "KEY_F") == 0) &&
+      StrUtil::IsInteger(p_KeyName.substr(5)))
+  {
+    return "F" + p_KeyName.substr(5);
+  }
+
+  if (std::count(p_KeyName.begin(), p_KeyName.end(), '\\') == 2)
+  {
+    const std::string keyStr = StrUtil::StrFromOct(p_KeyName);
+    if ((keyStr.size() == 2) && (keyStr.at(0) == '\33'))
+    {
+      const char c = keyStr.at(1);
+#if defined(__APPLE__)
+      // macOS menu style: ⌥S is Option-s, ⌥⇧S is Option-Shift-s.
+      const std::string opt = "\xe2\x8c\xa5"; // ⌥
+      const std::string shift = "\xe2\x87\xa7"; // ⇧
+      if ((c >= 'a') && (c <= 'z')) return opt + std::string(1, (char)(c - 'a' + 'A'));
+      if ((c >= 'A') && (c <= 'Z')) return opt + shift + std::string(1, c);
+      if (c == '\177') return opt + "\xe2\x8c\xab"; // ⌥⌫
+      if (c == '\11') return opt + "Tab";
+      if ((c > 0x20) && (c < 0x7f)) return opt + std::string(1, c);
+#else
+      if ((c > 0x20) && (c < 0x7f)) return "M-" + std::string(1, c);
+#endif
+    }
+  }
+
+  return "";
 }
 
 int UiKeyConfig::GetFunctionKeyOffset()
