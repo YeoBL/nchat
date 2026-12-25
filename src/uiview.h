@@ -46,6 +46,7 @@ public:
   int GetEntryWidth();
   int GetScreenWidth();
   int GetScreenHeight();
+  int GetEffectiveListWidth();
   void DecreaseListWidth();
   void IncreaseListWidth();
 

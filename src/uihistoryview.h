@@ -24,6 +24,10 @@ public:
   static void ResumeThumbnails();
   static void FlushThumbnails();
 
+  // Text for the row between a message and the older one above it: a date
+  // when the day changes, "New messages" above the first unread one.
+  static std::string DividerText(int64_t p_NewerMs, int64_t p_OlderMs, bool p_UnreadBoundary, int64_t p_NowMs);
+
 private:
   std::string GetTimeString(int64_t p_TimeSent);
 

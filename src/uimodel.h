@@ -192,6 +192,15 @@ private:
     void Copy();
     void Paste();
     void OnKeyCancel();
+    void OnKeyEscape();
+    bool MoveEntryToLineEdge(bool p_Start);
+    std::string GetModeTag();
+    void OnKeyToggleReadReceipts();
+    void OnKeyMarkRead();
+    bool HasUnreadIncoming(const std::string& p_ProfileId, const std::string& p_ChatId);
+    std::string GetModeContext();
+    void LeaveSelectMessage();
+    void SelectNewestMessage();
     bool PreEditMsg(std::string& p_ProfileId, std::string& p_ChatId, std::string& p_MsgId,
                     std::string& p_MsgDialogText);
     void StartEditMsg(const std::string& p_ProfileId, const std::string& p_ChatId, const std::string& p_MsgId);
@@ -344,6 +353,10 @@ private:
 #endif
     bool m_DeferInitialChat = false;
     bool m_HistoryInteraction = false;
+    // Read-receipt mode: when false, viewing never marks anything read and
+    // only the explicit mark_read key sends receipts.
+    bool m_ReadReceipts = true;
+    bool m_ExplicitMarkRead = false;
 
     int m_HelpOffset = 0;
   };
@@ -406,6 +419,7 @@ public:
   std::wstring GetEntryStrLocked();
   int GetHelpOffsetLocked();
   int64_t GetLastMessageTimeLocked(const std::string& p_ProfileId, const std::string& p_ChatId);
+  ChatInfo GetChatInfoLocked(const std::string& p_ProfileId, const std::string& p_ChatId);
   bool GetListDialogActiveLocked();
   bool GetFileListDialogActiveLocked();
   bool GetMessageDialogActiveLocked();
@@ -416,12 +430,15 @@ public:
   std::string GetProfileDisplayNameLocked(const std::string& p_ProfileId);
   std::string GetProfileSuffixLocked(const std::string& p_ProfileId);
   bool GetSelectMessageActiveLocked();
+  std::string GetModeTagLocked();
+  std::string GetModeContextLocked();
 
   void DownloadAttachmentLocked(const std::string& p_ProfileId, const std::string& p_ChatId, const std::string& p_MsgId,
                                 const std::string& p_FileId, DownloadFileAction p_DownloadFileAction);
   void FetchCachedMessageLocked(const std::string& p_ProfileId, const std::string& p_ChatId,
                                 const std::string& p_MsgId);
   bool IsMultipleProfilesLocked();
+  std::vector<std::string> GetProfileIdsLocked();
   void MarkReadLocked(const std::string& p_ProfileId, const std::string& p_ChatId, const std::string& p_MsgId,
                       bool p_WasUnread);
   void OnStatusUpdateLocked(uint32_t p_Status);
@@ -467,6 +484,8 @@ private:
   void OnKeySaveAttachment();
   void OnKeyEditMsg();
   void OnKeyQuit();
+  void OnKeyHistoryOldest();
+  void OnKeyCommandPalette();
   void OnKeyExtCall();
   void OnKeyAutoCompose();
   void OnKeySelectMention();

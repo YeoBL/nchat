@@ -26,20 +26,31 @@ void UiHelpView::Draw()
 
   curs_set(0);
 
+  // Short, plain-word hints for the current mode. Everything else is one key
+  // away in the F1 command palette, which the bar always names last.
   static std::wstring otherHelpItem = []()
   {
     std::vector<std::wstring> helpItems;
-    AppendHelpItem("other_commands_help", "OtherCmd", helpItems);
-    return !helpItems.empty() ? L" | " + helpItems.at(0) : std::wstring();
+    AppendHelpItem("other_commands_help", "More", helpItems);
+    return !helpItems.empty() ? L"  " + helpItems.at(0) : std::wstring();
+  }();
+
+  // The F1 palette hint ends every bar (except in dialogs), on every page.
+  static std::wstring paletteHelpItem = []()
+  {
+    std::vector<std::wstring> helpItems;
+    AppendHelpItem("command_palette", "All commands", helpItems);
+    return !helpItems.empty() ? helpItems.at(0) : std::wstring();
   }();
 
   static std::vector<std::wstring> listDialogHelpItems = []()
   {
     std::vector<std::wstring> helpItems;
     AppendHelpItem("ok", "Select", helpItems);
-    AppendHelpItem("cancel", "Cancel", helpItems);
-    AppendHelpItem("abc", "AddFiltr", helpItems);
-    AppendHelpItem("backspace", "DelFiltr", helpItems);
+    AppendHelpItem("escape", "Close", helpItems);
+    AppendHelpItem("abc", "Type to filter", helpItems);
+    AppendHelpItem("backspace", "Delete filter", helpItems);
+    AppendHelpItem("left", "Back", helpItems);
     return helpItems;
   }();
 
@@ -47,10 +58,10 @@ void UiHelpView::Draw()
   {
     std::vector<std::wstring> helpItems;
     AppendHelpItem("ok", "Select", helpItems);
-    AppendHelpItem("cancel", "Cancel", helpItems);
-    AppendHelpItem("abc", "AddFiltr", helpItems);
-    AppendHelpItem("backspace", "DelFiltr", helpItems);
-    AppendHelpItem("left", "Parent", helpItems);
+    AppendHelpItem("escape", "Close", helpItems);
+    AppendHelpItem("abc", "Type to filter", helpItems);
+    AppendHelpItem("backspace", "Delete filter", helpItems);
+    AppendHelpItem("left", "Parent folder", helpItems);
     return helpItems;
   }();
 
@@ -58,103 +69,52 @@ void UiHelpView::Draw()
   {
     std::vector<std::wstring> helpItems;
     AppendHelpItem("ok", "OK", helpItems);
-    AppendHelpItem("cancel", "Cancel", helpItems);
+    AppendHelpItem("escape", "Cancel", helpItems);
     return helpItems;
   }();
 
   static std::vector<std::wstring> editMessageHelpItems = []()
   {
     std::vector<std::wstring> helpItems;
-    AppendHelpItem("send_msg", "Save", helpItems);
-    AppendHelpItem("cancel", "Cancel", helpItems);
-    return helpItems;
-  }();
-
-  static std::vector<std::wstring> mainPreHelpItems = []()
-  {
-    std::vector<std::wstring> helpItems;
-    AppendHelpItem("send_msg", "SendMsg", helpItems);
-    AppendHelpItem("next_chat", "NextChat", helpItems);
-    AppendHelpItem("unread_chat", "JumpUnrd", helpItems);
-
-    AppendHelpItem("quit", "Quit", helpItems);
-    AppendHelpItem("select_emoji", "AddEmoji", helpItems);
-    AppendHelpItem("goto_chat", "GotoChat", helpItems);
-    AppendHelpItem("transfer", "SendFile", helpItems);
-    AppendHelpItem("client_actions", "Tools", helpItems);
-
-    return helpItems;
-  }();
-
-  static std::vector<std::wstring> mainPostHelpItems = []()
-  {
-    std::vector<std::wstring> helpItems;
-    AppendHelpItem("ext_edit", "ExtEdit", helpItems);
-    AppendHelpItem("ext_call", "ExtCall", helpItems);
-    AppendHelpItem("find", "Find", helpItems);
-    AppendHelpItem("find_next", "FindNext", helpItems);
-    AppendHelpItem("attachments", "Files", helpItems);
-    AppendHelpItem("global_search", "SearchAll", helpItems);
-    AppendHelpItem("folders", "Folders", helpItems);
-    AppendHelpItem("bookmarks", "Saved", helpItems);
-    AppendHelpItem("bulk_select", "SelectMany", helpItems);
-    AppendHelpItem("select_contact", "AddrBook", helpItems);
-    AppendHelpItem("select_mention", "Mention", helpItems);
-    AppendHelpItem("spell", "ExtSpell", helpItems);
-    AppendHelpItem("auto_compose", "AutoComp", helpItems);
-    AppendHelpItem("decrease_list_width", "DecListW", helpItems);
-    AppendHelpItem("increase_list_width", "IncListW", helpItems);
-
-    AppendHelpItem("cut", "Cut", helpItems);
-    AppendHelpItem("copy", "Copy", helpItems);
-    AppendHelpItem("paste", "Paste", helpItems);
-
-    AppendHelpItem("toggle_emoji", "TgEmoji", helpItems);
-    AppendHelpItem("toggle_list", "TgList", helpItems);
-    AppendHelpItem("toggle_top", "TgTop", helpItems);
-    AppendHelpItem("toggle_help", "TgHelp", helpItems);
-
+    AppendHelpItem("send_msg", "Save edit", helpItems);
+    AppendHelpItem("escape", "Cancel edit", helpItems);
+    AppendHelpItem("begin_line_alt", "Line start", helpItems);
+    AppendHelpItem("end_line", "Line end", helpItems);
     return helpItems;
   }();
 
   static std::vector<std::wstring> mainSelectHelpItems = []()
   {
     std::vector<std::wstring> helpItems;
-    helpItems.insert(std::end(helpItems), std::begin(mainPreHelpItems), std::end(mainPreHelpItems));
-
-    AppendHelpItem("up", "PrevMsg", helpItems);
-    AppendHelpItem("down", "NextMsg", helpItems);
-
-    AppendHelpItem("delete_msg", "DelMsg", helpItems);
-    AppendHelpItem("edit_msg", "EditMsg", helpItems);
-    AppendHelpItem("open", "OpenFile", helpItems);
-    AppendHelpItem("transcribe", "Transcript", helpItems);
-    AppendHelpItem("save", "SaveFile", helpItems);
-    AppendHelpItem("open_link", "OpenLink", helpItems);
-
-    AppendHelpItem("jump_quoted", "JumpQuoted", helpItems);
-    AppendHelpItem("react", "AddReact", helpItems);
-    AppendHelpItem("view_reactions", "WhoReacted", helpItems);
-    AppendHelpItem("message_info", "MsgInfo", helpItems);
-    AppendHelpItem("poll", "VotePoll", helpItems);
-    AppendHelpItem("open_msg", "ExtView", helpItems);
-    AppendHelpItem("forward_msg", "FwdMsg", helpItems);
-
-    helpItems.insert(std::end(helpItems), std::begin(mainPostHelpItems), std::end(mainPostHelpItems));
+    AppendHelpItem("send_msg", "Reply", helpItems);
+    AppendHelpItem("react", "React", helpItems);
+    AppendHelpItem("copy", "Copy", helpItems);
+    AppendHelpItem("forward_msg", "Forward", helpItems);
+    AppendHelpItem("edit_msg", "Edit", helpItems);
+    AppendHelpItem("delete_msg", "Delete", helpItems);
+    AppendHelpItem("open", "Open file", helpItems);
+    AppendHelpItem("open_link", "Open link", helpItems);
+    AppendHelpItem("message_info", "Receipts", helpItems);
+    AppendHelpItem("jump_quoted", "Go to quote", helpItems);
+    AppendHelpItem("escape", "Done", helpItems);
     return helpItems;
   }();
 
   static std::vector<std::wstring> mainDefaultHelpItems = []()
   {
     std::vector<std::wstring> helpItems;
-    helpItems.insert(std::end(helpItems), std::begin(mainPreHelpItems), std::end(mainPreHelpItems));
-
-    AppendHelpItem("up", "SelectMsg", helpItems);
-    AppendHelpItem("delete_chat", "DelChat", helpItems);
-    AppendHelpItem("archive_chat", "ArcChat", helpItems);
-    AppendHelpItem("pin", "Pin", helpItems);
-
-    helpItems.insert(std::end(helpItems), std::begin(mainPostHelpItems), std::end(mainPostHelpItems));
+    AppendHelpItem("send_msg", "Send", helpItems);
+    AppendHelpItem("up", "Select message", helpItems);
+    AppendHelpItem("next_chat", "Next chat", helpItems);
+    AppendHelpItem("unread_chat", "Next unread", helpItems);
+    AppendHelpItem("goto_chat", "Go to chat", helpItems);
+    AppendHelpItem("select_emoji", "Emoji", helpItems);
+    AppendHelpItem("transfer", "Send file", helpItems);
+    AppendHelpItem("find", "Find", helpItems);
+    AppendHelpItem("global_search", "Search all", helpItems);
+    AppendHelpItem("client_actions", "Tools", helpItems);
+    AppendHelpItem("toggle_read_receipts", "Receipts on/off", helpItems);
+    AppendHelpItem("quit", "Quit", helpItems);
     return helpItems;
   }();
 
@@ -171,12 +131,12 @@ void UiHelpView::Draw()
     prevW = m_W;
 
     const int maxW = m_W - 2;
-    listDialogHelpViews = GetHelpViews(maxW, listDialogHelpItems, otherHelpItem);
-    fileListDialogHelpViews = GetHelpViews(maxW, fileListDialogHelpItems, otherHelpItem);
-    messageDialogHelpViews = GetHelpViews(maxW, messageDialogHelpItems, otherHelpItem);
-    editMessageHelpViews = GetHelpViews(maxW, editMessageHelpItems, otherHelpItem);
-    selectHelpViews = GetHelpViews(maxW, mainSelectHelpItems, otherHelpItem);
-    defaultHelpViews = GetHelpViews(maxW, mainDefaultHelpItems, otherHelpItem);
+    listDialogHelpViews = GetHelpViews(maxW, listDialogHelpItems, otherHelpItem, L"");
+    fileListDialogHelpViews = GetHelpViews(maxW, fileListDialogHelpItems, otherHelpItem, L"");
+    messageDialogHelpViews = GetHelpViews(maxW, messageDialogHelpItems, otherHelpItem, L"");
+    editMessageHelpViews = GetHelpViews(maxW, editMessageHelpItems, otherHelpItem, paletteHelpItem);
+    selectHelpViews = GetHelpViews(maxW, mainSelectHelpItems, otherHelpItem, paletteHelpItem);
+    defaultHelpViews = GetHelpViews(maxW, mainDefaultHelpItems, otherHelpItem, paletteHelpItem);
   }
 
   static int colorPair = UiColorConfig::GetColorPair("help_color");
@@ -221,16 +181,22 @@ void UiHelpView::Draw()
 }
 
 std::vector<std::wstring> UiHelpView::GetHelpViews(const int p_MaxW, const std::vector<std::wstring>& p_HelpItems,
-                                                   const std::wstring& p_OtherHelpItem)
+                                                   const std::wstring& p_OtherHelpItem,
+                                                   const std::wstring& p_LastHelpItem)
 {
+  static const std::wstring separator = L"  ";
+  const std::wstring last = p_LastHelpItem.empty() ? std::wstring() : separator + p_LastHelpItem;
   std::vector<std::wstring> helpViews;
-  std::wstring helpView = StrUtil::Join(p_HelpItems, L" | ");
+  std::wstring helpView = StrUtil::Join(p_HelpItems, separator) + last;
   if (StrUtil::WStringWidth(helpView) <= p_MaxW)
   {
     helpViews.push_back(helpView);
   }
   else
   {
+    // Every page ends with the "more" key and the last item, so the F1 hint
+    // stays visible however narrow the terminal is.
+    const std::wstring suffix = p_OtherHelpItem + last;
     helpView.clear();
     for (int i = 0; i < (int)p_HelpItems.size(); ++i)
     {
@@ -240,13 +206,13 @@ std::vector<std::wstring> UiHelpView::GetHelpViews(const int p_MaxW, const std::
       }
       else
       {
-        if (StrUtil::WStringWidth(helpView + L" | " + p_HelpItems.at(i) + p_OtherHelpItem) < p_MaxW)
+        if (StrUtil::WStringWidth(helpView + separator + p_HelpItems.at(i) + suffix) < p_MaxW)
         {
-          helpView += L" | " + p_HelpItems.at(i);
+          helpView += separator + p_HelpItems.at(i);
         }
         else
         {
-          helpView += p_OtherHelpItem;
+          helpView += suffix;
           helpViews.push_back(helpView);
           helpView = p_HelpItems.at(i);
         }
@@ -255,7 +221,7 @@ std::vector<std::wstring> UiHelpView::GetHelpViews(const int p_MaxW, const std::
 
     if (!helpView.empty())
     {
-      helpView += p_OtherHelpItem;
+      helpView += suffix;
       helpViews.push_back(helpView);
     }
   }
@@ -276,53 +242,5 @@ void UiHelpView::AppendHelpItem(const std::string& p_Func, const std::string& p_
 
 std::string UiHelpView::GetKeyDisplay(const std::string& p_Func)
 {
-  if (p_Func == "abc") return "abc";
-
-  const std::string keyName = UiKeyConfig::GetStr(p_Func);
-  if ((keyName.size() == 9) && (keyName >= "KEY_CTRLA") && (keyName <= "KEY_CTRLZ"))
-  {
-    return "^" + keyName.substr(8, 1);
-  }
-  else if (std::count(keyName.begin(), keyName.end(), '\\') == 2)
-  {
-    const std::string keyStr = StrUtil::StrFromOct(keyName);
-    if ((keyStr.size() == 2) && (keyStr.at(0) == '\33') && StrUtil::IsValidTextKey(keyStr.at(1)))
-    {
-      return "M-" + keyStr.substr(1);
-    }
-  }
-  else if (keyName == "KEY_RETURN")
-  {
-    return "\xe2\x8f\x8e";
-  }
-  else if (keyName == "KEY_TAB")
-  {
-    return "Tab";
-  }
-  else if (keyName == "KEY_BTAB")
-  {
-    return "STab";
-  }
-  else if (keyName == "KEY_UP")
-  {
-    return "\xe2\x86\x91";
-  }
-  else if (keyName == "KEY_DOWN")
-  {
-    return "\xe2\x86\x93";
-  }
-  else if (keyName == "KEY_LEFT")
-  {
-    return "\xe2\x86\x90";
-  }
-  else if (keyName == "KEY_RIGHT")
-  {
-    return "\xe2\x86\x92";
-  }
-  else if (keyName == "KEY_BACKSPACE")
-  {
-    return "\xe2\x8c\xab";
-  }
-
-  return "";
+  return UiKeyConfig::GetKeyDisplay(p_Func);
 }

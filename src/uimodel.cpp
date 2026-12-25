@@ -42,6 +42,7 @@
 #include "uidialog.h"
 #include "uiattachmentlistdialog.h"
 #include "uiclientactiondialog.h"
+#include "uicommandpalette.h"
 #include "featuremedia.h"
 #include "featureutil.h"
 #include "presencecontacts.h"
@@ -113,6 +114,7 @@ void UiModel::Impl::Init()
 {
   m_View->Init();
   m_NextBadgeSyncMs = 0;
+  m_ReadReceipts = UiConfig::GetBool("read_receipts");
 }
 
 void UiModel::Impl::Cleanup()
@@ -316,6 +318,7 @@ void UiModel::Impl::EntryKeyHandler(wint_t p_Key)
   static wint_t keyDeleteLineAfterCursor = UiKeyConfig::GetKey("delete_line_after_cursor");
   static wint_t keyDeleteLineBeforeCursor = UiKeyConfig::GetKey("delete_line_before_cursor");
   static wint_t keyBeginLine = UiKeyConfig::GetKey("begin_line");
+  static wint_t keyBeginLineAlt = UiKeyConfig::GetKey("begin_line_alt");
   static wint_t keyEndLine = UiKeyConfig::GetKey("end_line");
   static wint_t keyBackwardWord = UiKeyConfig::GetKey("backward_word");
   static wint_t keyForwardWord = UiKeyConfig::GetKey("forward_word");
@@ -339,6 +342,7 @@ void UiModel::Impl::EntryKeyHandler(wint_t p_Key)
     {
       messageOffset = std::min(messageOffset + 1, messageCount - 1);
       RequestMessagesCurrentChat();
+      UpdateStatus();
     }
     else
     {
@@ -390,6 +394,7 @@ void UiModel::Impl::EntryKeyHandler(wint_t p_Key)
       if (messageOffset > 0)
       {
         messageOffset = messageOffset - 1;
+        UpdateStatus();
       }
       else
       {
@@ -482,7 +487,7 @@ void UiModel::Impl::EntryKeyHandler(wint_t p_Key)
     StrUtil::DeleteToPrevMatch(entryStr, entryPos, -1, L"\n");
     SetTyping(profileId, chatId, true);
   }
-  else if (p_Key == keyBeginLine)
+  else if ((p_Key == keyBeginLine) || (p_Key == keyBeginLineAlt))
   {
     StrUtil::JumpToPrevMatch(entryStr, entryPos, -1, L"\n");
   }
@@ -530,7 +535,7 @@ void UiModel::Impl::EntryKeyHandler(wint_t p_Key)
 
     SetTyping(profileId, chatId, true);
   }
-  else if (StrUtil::IsValidTextKey(p_Key))
+  else if (UiKeyConfig::IsTextKey(p_Key))
   {
     entryStr.insert(entryPos++, 1, p_Key);
     if (p_Key > 0xff)
@@ -785,6 +790,35 @@ void UiModel::Impl::OnKeyNextPage()
   SetSelectMessageActive(false);
 }
 
+bool UiModel::Impl::MoveEntryToLineEdge(bool p_Start)
+{
+  // Home/End edit the draft first: the first press moves to the start or end
+  // of the current line, and only a press already at that edge scrolls history.
+  if (GetSelectMessageActive() && !GetEditMessageActive()) return false;
+
+  std::string profileId = m_CurrentChat.first;
+  std::string chatId = m_CurrentChat.second;
+  int& entryPos = m_EntryPos[profileId][chatId];
+  std::wstring& entryStr = m_EntryStr[profileId][chatId];
+
+  int target = entryPos;
+  if (p_Start)
+  {
+    StrUtil::JumpToPrevMatch(entryStr, target, -1, L"\n");
+  }
+  else
+  {
+    StrUtil::JumpToNextMatch(entryStr, target, 0, L"\n");
+  }
+
+  if (target == entryPos) return false;
+
+  AnyUserKeyInput();
+  entryPos = target;
+  UpdateEntry();
+  return true;
+}
+
 bool UiModel::Impl::OnKeyHomeFetchCache()
 {
   AnyUserKeyInput();
@@ -926,17 +960,20 @@ void UiModel::Impl::MarkRead(const std::string& p_ProfileId, const std::string& 
   // background redraw is not an instruction to read the hidden conversation.
   if (m_ListDialogActive || m_MessageDialogActive || m_FileListDialogActive) return;
 
+  // Receipts off: nothing is marked read until the user asks for it.
+  if (!m_ReadReceipts && !m_ExplicitMarkRead) return;
+
   // Generally only mark read if message was unread, except if protocol needs to know every view
   const bool markReadEveryView = HasProtocolFeature(p_ProfileId, FeatureMarkReadEveryView);
   if (!markReadEveryView && !p_WasUnread) return;
 
   // mark_read_on_view must be enabled (default), or user has performed view end of history action; page down, end, etc
   static const bool markReadOnView = UiConfig::GetBool("mark_read_on_view");
-  if (!markReadOnView && !m_HistoryInteraction) return;
+  if (!markReadOnView && !m_HistoryInteraction && !m_ExplicitMarkRead) return;
 
   // Terminal must be active (default), unless mark_read_when_inactive is enabled
   static const bool markReadWhenInactive = UiConfig::GetBool("mark_read_when_inactive");
-  if (!(m_TerminalActive || markReadWhenInactive)) return;
+  if (!(m_TerminalActive || markReadWhenInactive || m_ExplicitMarkRead)) return;
 
   // Current chat must be set (default), unless mark_read_any_chat is enabled
   static const bool markReadAnyChat = UiConfig::GetBool("mark_read_any_chat");
@@ -3750,6 +3787,105 @@ void UiModel::Impl::SetSelectMessageActive(bool p_SelectMessageActive)
   if (!p_SelectMessageActive) m_ReplyQuotes.erase(m_CurrentChat);
   SetHelpOffset(0);
   UpdateHelp();
+  UpdateStatus();
+}
+
+std::string UiModel::Impl::GetModeTag()
+{
+  std::string tag;
+  if (GetEditMessageActive()) tag = "[EDIT]";
+  else if (GetSelectMessageActive()) tag = "[SELECT]";
+
+  if (!m_ReadReceipts)
+  {
+    const std::string markRead = UiKeyConfig::GetKeyDisplay("mark_read");
+    const bool unread = HasUnreadIncoming(m_CurrentChat.first, m_CurrentChat.second);
+    if (!tag.empty()) tag += " ";
+    tag += (unread && !markRead.empty()) ? "[RECEIPTS OFF: " + markRead + " marks read]" : "[RECEIPTS OFF]";
+  }
+
+  return tag;
+}
+
+bool UiModel::Impl::HasUnreadIncoming(const std::string& p_ProfileId, const std::string& p_ChatId)
+{
+  for (const auto& message : m_Messages[p_ProfileId][p_ChatId])
+  {
+    if (!message.second.isOutgoing && !message.second.isRead) return true;
+  }
+
+  return false;
+}
+
+void UiModel::Impl::OnKeyToggleReadReceipts()
+{
+  AnyUserKeyInput();
+  m_ReadReceipts = !m_ReadReceipts;
+  UiConfig::SetBool("read_receipts", m_ReadReceipts);
+  // Turning receipts back on marks what is on screen, as it always did.
+  UpdateHistory();
+  UpdateStatus();
+  UpdateHelp();
+}
+
+void UiModel::Impl::OnKeyMarkRead()
+{
+  AnyUserKeyInput();
+  const std::string profileId = m_CurrentChat.first;
+  const std::string chatId = m_CurrentChat.second;
+  if (profileId.empty() || chatId.empty()) return;
+
+  std::vector<std::string> unreadIds;
+  for (const auto& message : m_Messages[profileId][chatId])
+  {
+    if (!message.second.isOutgoing && !message.second.isRead) unreadIds.push_back(message.first);
+  }
+
+  m_ExplicitMarkRead = true;
+  for (const auto& msgId : unreadIds)
+  {
+    MarkRead(profileId, chatId, msgId, true /*p_WasUnread*/);
+  }
+  m_ExplicitMarkRead = false;
+
+  UpdateHistory();
+  UpdateStatus();
+}
+
+std::string UiModel::Impl::GetModeContext()
+{
+  static const bool modeHint = UiConfig::GetBool("entry_mode_hint");
+  if (!modeHint) return "";
+
+  const std::string send = UiKeyConfig::GetKeyDisplay("send_msg");
+  const std::string escape = UiKeyConfig::GetKeyDisplay("escape");
+  if (GetEditMessageActive())
+  {
+    return "\xe2\x9c\x8e Editing your message \xc2\xb7 " + send + " save \xc2\xb7 " + escape + " cancel";
+  }
+
+  if (!GetSelectMessageActive()) return "";
+
+  ChatMessage reply;
+  AddQuoteFromSelectedMessage(reply);
+  if (reply.quotedId.empty() && reply.quotedText.empty()) return "";
+
+  const std::string& profileId = m_CurrentChat.first;
+  std::string sender = "you";
+  const auto protocol = m_Protocols.find(profileId);
+  const std::string selfId = (protocol != m_Protocols.end() && protocol->second) ? protocol->second->GetSelfId() : "";
+  if (!reply.quotedSender.empty() && !IsContactSelf(profileId, reply.quotedSender) &&
+      (reply.quotedSender != selfId))
+  {
+    sender = GetContactListName(profileId, reply.quotedSender, true /*p_AllowId*/, true /*p_AllowAlias*/);
+  }
+
+  std::string text = reply.quotedText.substr(0, reply.quotedText.find('\n'));
+  if (text.empty()) text = "message";
+  text = StrUtil::ToString(StrUtil::TrimWString(StrUtil::ToWString(text), 40));
+  const bool customQuote = (m_ReplyQuotes.find(m_CurrentChat) != m_ReplyQuotes.end());
+  return "\xe2\x86\xb3 Reply to " + sender + ": \xe2\x80\x9c" + text + "\xe2\x80\x9d" +
+    (customQuote ? " (edited quote)" : "") + " \xc2\xb7 " + send + " send \xc2\xb7 " + escape + " cancel";
 }
 
 bool UiModel::Impl::GetListDialogActive()
@@ -3811,6 +3947,7 @@ void UiModel::Impl::SetEditMessageActive(bool p_EditMessageActive)
 
   SetHelpOffset(0);
   UpdateHelp();
+  UpdateStatus();
 }
 
 bool UiModel::Impl::GetFindMessageActive()
@@ -4353,7 +4490,48 @@ void UiModel::Impl::OnKeyCancel()
     return;
   }
 
+  // Leaving message selection is the expected meaning of cancel there; clearing
+  // the draft from select mode lost text the user could not see being typed.
+  if (GetSelectMessageActive())
+  {
+    LeaveSelectMessage();
+    return;
+  }
+
   Clear(true /*p_AllowUndo*/);
+}
+
+void UiModel::Impl::OnKeyEscape()
+{
+  AnyUserKeyInput();
+  // Cancel the innermost state only. Escape never clears or sends a draft.
+  if (GetEditMessageActive())
+  {
+    SetEditMessageActive(false);
+    UpdateEntry();
+  }
+  else if (GetSelectMessageActive())
+  {
+    LeaveSelectMessage();
+  }
+}
+
+void UiModel::Impl::SelectNewestMessage()
+{
+  if (GetEditMessageActive()) return;
+  if (m_Messages[m_CurrentChat.first][m_CurrentChat.second].empty()) return;
+
+  ResetMessageOffset();
+  SetSelectMessageActive(true);
+  UpdateHistory();
+}
+
+void UiModel::Impl::LeaveSelectMessage()
+{
+  ResetMessageOffset();
+  SetSelectMessageActive(false);
+  UpdateHistory();
+  UpdateEntry();
 }
 
 std::string UiModel::Impl::EntryStrToSendStr(const std::wstring& p_EntryStr)
@@ -5212,6 +5390,8 @@ void UiModel::KeyHandler(wint_t p_Key)
   static wint_t keyNextPage = UiKeyConfig::GetKey("next_page");
   static wint_t keyEnd = UiKeyConfig::GetKey("end");
   static wint_t keyHome = UiKeyConfig::GetKey("home");
+  static wint_t keyHistoryOldest = UiKeyConfig::GetKey("history_oldest");
+  static wint_t keyHistoryNewest = UiKeyConfig::GetKey("history_newest");
 
   static wint_t keySendMsg = UiKeyConfig::GetKey("send_msg");
   static wint_t keyNextChat = UiKeyConfig::GetKey("next_chat");
@@ -5228,6 +5408,10 @@ void UiModel::KeyHandler(wint_t p_Key)
   static wint_t keyPin = UiKeyConfig::GetKey("pin");
   static wint_t keyEditMsg = UiKeyConfig::GetKey("edit_msg");
   static wint_t keyCancel = UiKeyConfig::GetKey("cancel");
+  static wint_t keyEscape = UiKeyConfig::GetKey("escape");
+  static wint_t keyToggleReadReceipts = UiKeyConfig::GetKey("toggle_read_receipts");
+  static wint_t keyCommandPalette = UiKeyConfig::GetKey("command_palette");
+  static wint_t keyMarkRead = UiKeyConfig::GetKey("mark_read");
 
   static wint_t keyOpen = UiKeyConfig::GetKey("open");
   static wint_t keyOpenLink = UiKeyConfig::GetKey("open_link");
@@ -5341,23 +5525,30 @@ void UiModel::KeyHandler(wint_t p_Key)
   }
   else if (p_Key == keyHome)
   {
-    bool performedFetchAllCache = false;
+    bool movedInEntry = false;
     {
       std::unique_lock<owned_mutex> lock(m_ModelMutex);
-      performedFetchAllCache = GetImpl().OnKeyHomeFetchCache();
+      movedInEntry = GetImpl().MoveEntryToLineEdge(true);
     }
 
-    if (performedFetchAllCache)
+    if (!movedInEntry)
     {
-      TimeUtil::Sleep(0.2); // @todo: wait for request completion, with timeout
-    }
-
-    {
-      std::unique_lock<owned_mutex> lock(m_ModelMutex);
-      GetImpl().OnKeyHomeFetchNext();
+      OnKeyHistoryOldest();
     }
   }
+  else if (p_Key == keyHistoryOldest)
+  {
+    OnKeyHistoryOldest();
+  }
   else if (p_Key == keyEnd)
+  {
+    std::unique_lock<owned_mutex> lock(m_ModelMutex);
+    if (!GetImpl().MoveEntryToLineEdge(false))
+    {
+      GetImpl().OnKeyEnd();
+    }
+  }
+  else if (p_Key == keyHistoryNewest)
   {
     std::unique_lock<owned_mutex> lock(m_ModelMutex);
     GetImpl().OnKeyEnd();
@@ -5481,6 +5672,25 @@ void UiModel::KeyHandler(wint_t p_Key)
     std::unique_lock<owned_mutex> lock(m_ModelMutex);
     GetImpl().OnKeyCancel();
   }
+  else if (p_Key == keyEscape)
+  {
+    std::unique_lock<owned_mutex> lock(m_ModelMutex);
+    GetImpl().OnKeyEscape();
+  }
+  else if (p_Key == keyCommandPalette)
+  {
+    OnKeyCommandPalette();
+  }
+  else if (p_Key == keyToggleReadReceipts)
+  {
+    std::unique_lock<owned_mutex> lock(m_ModelMutex);
+    GetImpl().OnKeyToggleReadReceipts();
+  }
+  else if (p_Key == keyMarkRead)
+  {
+    std::unique_lock<owned_mutex> lock(m_ModelMutex);
+    GetImpl().OnKeyMarkRead();
+  }
   else if (p_Key == keyDecreaseListWidth)
   {
     std::unique_lock<owned_mutex> lock(m_ModelMutex);
@@ -5542,6 +5752,75 @@ void UiModel::KeyHandler(wint_t p_Key)
   {
     std::unique_lock<owned_mutex> lock(m_ModelMutex);
     GetImpl().EntryKeyHandler(p_Key);
+  }
+}
+
+void UiModel::OnKeyCommandPalette()
+{
+  bool selectActive = false;
+  bool readReceipts = true;
+  {
+    std::unique_lock<owned_mutex> lock(m_ModelMutex);
+    GetImpl().AnyUserKeyInput();
+    selectActive = GetImpl().GetSelectMessageActive() && !GetImpl().GetEditMessageActive();
+    readReceipts = GetImpl().m_ReadReceipts;
+  }
+
+  // Open modal dialog without model mutex held
+  std::string action;
+  {
+    UiDialogParams params(this, "Commands and keys: type to search, Enter runs", 0.8, 0.8);
+    UiCommandPalette dialog(params, selectActive, readReceipts);
+    if (dialog.Run())
+    {
+      action = dialog.GetSelectedAction();
+    }
+  }
+
+  {
+    std::unique_lock<owned_mutex> lock(m_ModelMutex);
+    GetImpl().ReinitView();
+  }
+
+  if (action.empty()) return;
+
+  if (action == "toggle_top")
+  {
+    std::unique_lock<owned_mutex> lock(m_ModelMutex);
+    GetImpl().OnKeyToggleTop();
+    return;
+  }
+
+  if (action == "select_message")
+  {
+    std::unique_lock<owned_mutex> lock(m_ModelMutex);
+    GetImpl().SelectNewestMessage();
+    return;
+  }
+
+  const int key = UiKeyConfig::GetKey(action);
+  if ((key > 0) && (key != UiKeyConfig::GetKey("command_palette")))
+  {
+    KeyHandler(key);
+  }
+}
+
+void UiModel::OnKeyHistoryOldest()
+{
+  bool performedFetchAllCache = false;
+  {
+    std::unique_lock<owned_mutex> lock(m_ModelMutex);
+    performedFetchAllCache = GetImpl().OnKeyHomeFetchCache();
+  }
+
+  if (performedFetchAllCache)
+  {
+    TimeUtil::Sleep(0.2); // @todo: wait for request completion, with timeout
+  }
+
+  {
+    std::unique_lock<owned_mutex> lock(m_ModelMutex);
+    GetImpl().OnKeyHomeFetchNext();
   }
 }
 
@@ -5713,6 +5992,14 @@ void UiModel::SetTerminalActive(bool p_TerminalActive)
   GetImpl().SetTerminalActive(p_TerminalActive);
 }
 
+ChatInfo UiModel::GetChatInfoLocked(const std::string& p_ProfileId, const std::string& p_ChatId)
+{
+  nc_assert(m_ModelMutex.owns_lock());
+  const auto& profileChats = GetImpl().m_ChatInfos[p_ProfileId];
+  const auto it = profileChats.find(p_ChatId);
+  return (it != profileChats.end()) ? it->second : ChatInfo();
+}
+
 bool UiModel::GetChatIsUnreadLocked(const std::string& p_ProfileId, const std::string& p_ChatId)
 {
   nc_assert(m_ModelMutex.owns_lock());
@@ -5853,6 +6140,18 @@ bool UiModel::GetSelectMessageActiveLocked()
   return GetImpl().GetSelectMessageActive();
 }
 
+std::string UiModel::GetModeTagLocked()
+{
+  nc_assert(m_ModelMutex.owns_lock());
+  return GetImpl().GetModeTag();
+}
+
+std::string UiModel::GetModeContextLocked()
+{
+  nc_assert(m_ModelMutex.owns_lock());
+  return GetImpl().GetModeContext();
+}
+
 void UiModel::DownloadAttachmentLocked(const std::string& p_ProfileId, const std::string& p_ChatId,
                                        const std::string& p_MsgId,
                                        const std::string& p_FileId, DownloadFileAction p_DownloadFileAction)
@@ -5872,6 +6171,19 @@ bool UiModel::IsMultipleProfilesLocked()
 {
   nc_assert(m_ModelMutex.owns_lock());
   return GetImpl().IsMultipleProfiles();
+}
+
+std::vector<std::string> UiModel::GetProfileIdsLocked()
+{
+  nc_assert(m_ModelMutex.owns_lock());
+  std::vector<std::string> profileIds;
+  for (const auto& protocol : GetImpl().m_Protocols)
+  {
+    profileIds.push_back(protocol.first);
+  }
+
+  std::sort(profileIds.begin(), profileIds.end());
+  return profileIds;
 }
 
 void UiModel::MarkReadLocked(const std::string& p_ProfileId, const std::string& p_ChatId, const std::string& p_MsgId,

@@ -73,7 +73,7 @@ void UiTextInputDialog::KeyHandler(wint_t p_Key)
   {
     m_Model->SetTerminalActive(false);
   }
-  else if (p_Key == keyCancel)
+  else if (UiKeyConfig::IsCancelKey(p_Key))
   {
     m_Result = false;
     m_Running = false;
@@ -193,7 +193,7 @@ void UiTextInputDialog::EntryKeyHandler(wint_t p_Key)
       }
     }
   }
-  else if (StrUtil::IsValidTextKey(p_Key))
+  else if (UiKeyConfig::IsTextKey(p_Key))
   {
     entryStr.insert(entryPos++, 1, p_Key);
   }

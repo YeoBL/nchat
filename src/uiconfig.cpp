@@ -91,6 +91,15 @@ void UiConfig::Init()
     { "transcribe_app", "" },
     { "typing_status_share", "1" },
     { "undo_clear_input", "1" },
+    { "escape_delay_ms", "50" },
+    { "entry_mode_hint", "1" },
+    { "read_receipts", "1" },
+    { "list_width_auto", "1" },
+    { "list_show_time", "1" },
+    { "list_service_marker", "1" },
+    { "top_status_per_account", "1" },
+    { "history_date_divider", "1" },
+    { "history_unread_divider", "1" },
     { "unread_indicator", "*" },
   };
 

@@ -84,7 +84,7 @@ void UiView::Init()
   }
 
   {
-    int w = m_ListWidth;
+    int w = GetEffectiveListWidth();
     int h = m_UiScreen->H() - m_UiTopView->H() - m_UiHelpView->H() -
       m_UiEntryView->H() - m_UiStatusView->H();
     int x = 0;
@@ -249,8 +249,19 @@ int UiView::GetScreenHeight()
   return m_UiScreen->H();
 }
 
+int UiView::GetEffectiveListWidth()
+{
+  // Automatic width: about a seventh of the terminal, at most 32 columns and
+  // never narrower than list_width. Adjusting the width by key turns it off.
+  if (!UiConfig::GetBool("list_width_auto") || (m_ListWidth <= 0) || !m_UiScreen) return m_ListWidth;
+
+  return std::max(m_ListWidth, std::min(32, (m_UiScreen->W() * 14) / 100));
+}
+
 void UiView::DecreaseListWidth()
 {
+  m_ListWidth = GetEffectiveListWidth();
+  UiConfig::SetBool("list_width_auto", false);
   if (m_ListWidth > 0)
   {
     --m_ListWidth;
@@ -259,6 +270,8 @@ void UiView::DecreaseListWidth()
 
 void UiView::IncreaseListWidth()
 {
+  m_ListWidth = GetEffectiveListWidth();
+  UiConfig::SetBool("list_width_auto", false);
   if (m_ListWidth < m_UiScreen->W())
   {
     ++m_ListWidth;

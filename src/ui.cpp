@@ -7,6 +7,7 @@
 
 #include "ui.h"
 
+#include <algorithm>
 #include <locale.h>
 #include <unistd.h>
 
@@ -56,6 +57,9 @@ void Ui::Init()
   cbreak();
   UiConfig::GetBool("linefeed_on_enter") ? nl() : nonl();
   keypad(stdscr, TRUE);
+  // A lone Escape cancels; Option keys arrive as Escape-prefixed sequences that
+  // the terminal writes in one burst, so a short wait still separates them.
+  set_escdelay(std::max(1, UiConfig::GetNum("escape_delay_ms")));
   curs_set(0);
   timeout(0);
   EmojiList::Init();

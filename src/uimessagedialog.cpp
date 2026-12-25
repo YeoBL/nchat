@@ -72,7 +72,7 @@ void UiMessageDialog::KeyHandler(wint_t p_Key)
   {
     m_Model->SetTerminalActive(false);
   }
-  else if (p_Key == keyCancel)
+  else if (UiKeyConfig::IsCancelKey(p_Key))
   {
     m_Result = false;
     m_Running = false;

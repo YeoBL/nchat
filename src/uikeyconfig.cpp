@@ -28,6 +28,7 @@ void UiKeyConfig::InitKeyCodes(bool p_MapKeys)
   m_KeyCodes = std::map<std::string, int>({
     // additional keys
     { "KEY_TAB", keyCodeTab },
+    { "KEY_ESC", 27 },
     { "KEY_SPACE", keyCodeSpace },
     { "KEY_RETURN", keyCodeReturn },
     { "KEY_NONE", -1 },
@@ -188,6 +189,7 @@ void UiKeyConfig::Init(bool p_MapKeys)
   const std::map<std::string, std::string> defaultConfig =
   {
     { "cancel", "KEY_CTRLC" },
+    { "escape", "KEY_ESC" },
     { "clear", "KEY_CTRLC" },
     { "quit", "KEY_CTRLQ" },
     { "left", "KEY_LEFT" },
@@ -206,6 +208,9 @@ void UiKeyConfig::Init(bool p_MapKeys)
     { "delete_line_after_cursor", "KEY_CTRLK" },
     { "delete_line_before_cursor", "KEY_CTRLU" },
     { "begin_line", "KEY_CTRLA" },
+    { "begin_line_alt", "KEY_CTRLB" }, // GNU Screen takes Ctrl-A
+    { "history_oldest", "\\33\\74" }, // alt/opt-<
+    { "history_newest", "\\33\\76" }, // alt/opt->
     { "end_line", "KEY_CTRLE" },
 #if defined(__APPLE__)
     { "backward_word", "\\33\\142" }, // opt-left
@@ -228,11 +233,14 @@ void UiKeyConfig::Init(bool p_MapKeys)
     { "message_info", "\\33\\155" }, // alt/opt-m
     { "poll", "\\33\\157" }, // alt/opt-o
     { "attachments", "\\33\\106" }, // alt/opt-shift-f
+    { "command_palette", "KEY_F1" },
     { "client_actions", "KEY_F2" },
     { "global_search", "KEY_F3" },
     { "folders", "KEY_F4" },
     { "bookmarks", "KEY_F5" },
     { "bulk_select", "KEY_F6" },
+    { "toggle_read_receipts", "KEY_F7" },
+    { "mark_read", "KEY_F8" },
     { "transcribe", "\\33\\124" }, // alt/opt-shift-t
     { "spell", "\\33\\44" }, // alt/opt-$
     { "edit_reply_quote", "\\33\\121" }, // alt/opt-shift-q
@@ -394,14 +402,101 @@ int UiKeyConfig::GetVirtualKeyCodeFromOct(const std::string& p_KeyOct)
   }
 }
 
-int UiKeyConfig::ReserveVirtualKeyCode()
+int& UiKeyConfig::NextVirtualKeyCode()
 {
   // Using Unicode's first Private Use Area (U+E000–U+F8FF) and starting at a
   // code point currently not identified as used by any vendor in
   // https://en.wikipedia.org/wiki/Private_Use_Areas
   // (side-note: wchar_t is UTF-32 on Linux/Mac, i.e. equal to Unicode code points.)
   static int keyCode = 0xF300;
-  return keyCode++;
+  return keyCode;
+}
+
+int UiKeyConfig::ReserveVirtualKeyCode()
+{
+  return NextVirtualKeyCode()++;
+}
+
+bool UiKeyConfig::IsTextKey(int p_Key)
+{
+  if (p_Key < 0x20) return false;
+  if (p_Key == 0x7f) return false;
+  if (p_Key >= GetFunctionKeyOffset()) return false;
+  if ((p_Key >= 0xF300) && (p_Key < NextVirtualKeyCode())) return false;
+  return true;
+}
+
+bool UiKeyConfig::IsCancelKey(int p_Key)
+{
+  static const int keyCancel = GetKey("cancel");
+  static const int keyEscape = GetKey("escape");
+  return (p_Key == keyCancel) || (p_Key == keyEscape);
+}
+
+std::string UiKeyConfig::GetKeyDisplay(const std::string& p_Func)
+{
+  if (p_Func == "abc") return "abc";
+
+  return GetKeyNameDisplay(GetStr(p_Func));
+}
+
+std::string UiKeyConfig::GetKeyNameDisplay(const std::string& p_KeyName)
+{
+  static const std::map<std::string, std::string> s_Names =
+  {
+    { "KEY_RETURN", "\xe2\x8f\x8e" }, // ⏎
+    { "KEY_TAB", "Tab" },
+    { "KEY_BTAB", "\xe2\x87\xa7Tab" }, // ⇧Tab
+    { "KEY_UP", "\xe2\x86\x91" }, // ↑
+    { "KEY_DOWN", "\xe2\x86\x93" }, // ↓
+    { "KEY_LEFT", "\xe2\x86\x90" }, // ←
+    { "KEY_RIGHT", "\xe2\x86\x92" }, // →
+    { "KEY_BACKSPACE", "\xe2\x8c\xab" }, // ⌫
+    { "KEY_ALT_BACKSPACE", "\xe2\x8c\xab" }, // ⌫
+    { "KEY_DC", "Del" },
+    { "KEY_HOME", "Home" },
+    { "KEY_END", "End" },
+    { "KEY_PPAGE", "PgUp" },
+    { "KEY_NPAGE", "PgDn" },
+    { "KEY_ESC", "Esc" },
+  };
+
+  auto it = s_Names.find(p_KeyName);
+  if (it != s_Names.end()) return it->second;
+
+  if ((p_KeyName.size() == 9) && (p_KeyName >= "KEY_CTRLA") && (p_KeyName <= "KEY_CTRLZ"))
+  {
+    return "^" + p_KeyName.substr(8, 1);
+  }
+
+  if ((p_KeyName.size() >= 5) && (p_KeyName.compare(0, 5, "KEY_F") == 0) &&
+      StrUtil::IsInteger(p_KeyName.substr(5)))
+  {
+    return "F" + p_KeyName.substr(5);
+  }
+
+  if (std::count(p_KeyName.begin(), p_KeyName.end(), '\\') == 2)
+  {
+    const std::string keyStr = StrUtil::StrFromOct(p_KeyName);
+    if ((keyStr.size() == 2) && (keyStr.at(0) == '\33'))
+    {
+      const char c = keyStr.at(1);
+#if defined(__APPLE__)
+      // macOS menu style: ⌥S is Option-s, ⌥⇧S is Option-Shift-s.
+      const std::string opt = "\xe2\x8c\xa5"; // ⌥
+      const std::string shift = "\xe2\x87\xa7"; // ⇧
+      if ((c >= 'a') && (c <= 'z')) return opt + std::string(1, (char)(c - 'a' + 'A'));
+      if ((c >= 'A') && (c <= 'Z')) return opt + shift + std::string(1, c);
+      if (c == '\177') return opt + "\xe2\x8c\xab"; // ⌥⌫
+      if (c == '\11') return opt + "Tab";
+      if ((c > 0x20) && (c < 0x7f)) return opt + std::string(1, c);
+#else
+      if ((c > 0x20) && (c < 0x7f)) return "M-" + std::string(1, c);
+#endif
+    }
+  }
+
+  return "";
 }
 
 int UiKeyConfig::GetFunctionKeyOffset()

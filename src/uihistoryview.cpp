@@ -8,6 +8,8 @@
 #include "uihistoryview.h"
 
 #include <algorithm>
+#include <ctime>
+#include <limits>
 #include <map>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -130,6 +132,50 @@ UiHistoryView::~UiHistoryView()
   }
 }
 
+std::string UiHistoryView::DividerText(int64_t p_NewerMs, int64_t p_OlderMs, bool p_UnreadBoundary, int64_t p_NowMs)
+{
+  auto day = [](int64_t p_Ms, struct tm& p_Tm)
+  {
+    const time_t secs = (time_t)(p_Ms / 1000);
+    localtime_r(&secs, &p_Tm);
+    return (p_Tm.tm_year * 1000) + p_Tm.tm_yday;
+  };
+
+  std::string date;
+  struct tm newerTm;
+  struct tm olderTm;
+  struct tm nowTm;
+  const bool validTimes = (p_NewerMs > 0) && (p_OlderMs > 0) &&
+    (p_NewerMs != std::numeric_limits<int64_t>::max()) && (p_OlderMs != std::numeric_limits<int64_t>::max());
+  if (validTimes && (day(p_NewerMs, newerTm) != day(p_OlderMs, olderTm)))
+  {
+    const int today = day(p_NowMs, nowTm);
+    const int newerDay = day(p_NewerMs, newerTm);
+    char buf[64] = { 0 };
+    if (newerDay == today)
+    {
+      date = "Today";
+    }
+    else if ((newerTm.tm_year == nowTm.tm_year) && (newerTm.tm_yday + 1 == nowTm.tm_yday))
+    {
+      date = "Yesterday";
+    }
+    else
+    {
+      strftime(buf, sizeof(buf), (newerTm.tm_year == nowTm.tm_year) ? "%A %e %B" : "%A %e %B %Y", &newerTm);
+      date = buf;
+      StrUtil::ReplaceString(date, "  ", " ");
+    }
+  }
+
+  if (p_UnreadBoundary)
+  {
+    return date.empty() ? "New messages" : "New messages \xc2\xb7 " + date;
+  }
+
+  return date;
+}
+
 void UiHistoryView::Draw()
 {
   if (m_ThumbnailRevision != s_ThumbnailRevision)
@@ -175,6 +221,34 @@ void UiHistoryView::Draw()
 
   m_HistoryShowCount = 0;
   std::vector<ThumbnailPlacement> thumbnailPlacements;
+
+  // Remember where unread messages started when the chat was opened, before
+  // drawing marks them read, so the "New messages" divider stays put.
+  static const bool dateDivider = UiConfig::GetBool("history_date_divider");
+  static const bool unreadDivider = UiConfig::GetBool("history_unread_divider");
+  static std::pair<std::string, std::string> s_DividerChat;
+  static std::string s_DividerMsgId;
+  static bool s_DividerComputed = false;
+  if (s_DividerChat != currentChat)
+  {
+    s_DividerChat = currentChat;
+    s_DividerMsgId.clear();
+    s_DividerComputed = false;
+  }
+
+  if (unreadDivider && !s_DividerComputed && !messageVec.empty())
+  {
+    s_DividerComputed = true;
+    for (const auto& msgId : messageVec) // newest first
+    {
+      auto msgIt = messages.find(msgId);
+      if (msgIt == messages.end()) continue;
+      if (msgIt->second.isOutgoing || msgIt->second.isRead) break;
+      s_DividerMsgId = msgId;
+    }
+  }
+
+  const int64_t drawNowMs = (int64_t)time(nullptr) * 1000;
 
   bool firstMessage = true;
   int y = m_PaddedH - 1;
@@ -578,6 +652,36 @@ void UiHistoryView::Draw()
     ++m_HistoryShowCount;
 
     if (--y < 0) break;
+
+    // The row between this message and the older one above it.
+    if (dateDivider || unreadDivider)
+    {
+      auto olderIt = std::next(it);
+      while ((olderIt != messageVec.end()) && (messages.find(*olderIt) == messages.end())) ++olderIt;
+      if (olderIt != messageVec.end())
+      {
+        const ChatMessage& older = messages.at(*olderIt);
+        const bool unreadBoundary = unreadDivider && !s_DividerMsgId.empty() && (*it == s_DividerMsgId);
+        const std::string text = DividerText(dateDivider ? msg.timeSent : 0, dateDivider ? older.timeSent : 0,
+                                             unreadBoundary, drawNowMs);
+        if (!text.empty())
+        {
+          static const std::wstring dash = L"\u2500";
+          const std::wstring label = L" " + StrUtil::ToWString(text) + L" ";
+          const int labelW = StrUtil::WStringWidth(label);
+          const int side = std::max(0, (m_PaddedW - labelW) / 2);
+          std::wstring line;
+          for (int i = 0; i < side; ++i) line += dash;
+          line += label;
+          while (StrUtil::WStringWidth(line) < m_PaddedW) line += dash;
+          line = StrUtil::TrimWString(line, m_PaddedW);
+          const int dividerAttr = unreadBoundary ? A_BOLD : A_DIM;
+          wattron(m_PaddedWin, dividerAttr | colorPairTextRecv);
+          UiCursesText::Draw(m_PaddedWin, y, 0, line.c_str(), line.size());
+          wattroff(m_PaddedWin, dividerAttr | colorPairTextRecv);
+        }
+      }
+    }
 
     if (--y < 0) break;
 
