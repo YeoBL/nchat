@@ -48,7 +48,6 @@ bool UiTextInputDialog::Run()
 
 void UiTextInputDialog::KeyHandler(wint_t p_Key)
 {
-  static wint_t keyCancel = UiKeyConfig::GetKey("cancel");
   static wint_t keyQuit = UiKeyConfig::GetKey("quit");
   static wint_t keyOtherCommandsHelp = UiKeyConfig::GetKey("other_commands_help");
   static wint_t keyOk = UiKeyConfig::GetKey("ok");
