@@ -33,6 +33,11 @@ void UiEntryView::Draw()
 
   curs_set(0);
 
+  // While replying or editing, the first row says what ^X will do.
+  const std::string context = m_Model->GetModeContextLocked();
+  const int contextRows = (!context.empty() && (m_H >= 2)) ? 1 : 0;
+  const int textRows = m_H - contextRows;
+
   std::wstring input = m_Model->GetEntryStrLocked();
   const int inputPos = m_Model->GetEntryPosLocked();
   std::wstring line;
@@ -48,15 +53,23 @@ void UiEntryView::Draw()
   wbkgd(m_Win, attribute | colorPair | ' ');
   wattron(m_Win, attribute | colorPair);
 
-  int yoffs = (cy < (m_H - 1)) ? 0 : (cy - (m_H - 1));
+  int yoffs = (cy < (textRows - 1)) ? 0 : (cy - (textRows - 1));
 
-  for (int i = 0; i < m_H; ++i)
+  if (contextRows > 0)
+  {
+    std::wstring wcontext = StrUtil::TrimWString(StrUtil::ToWString(context), m_W);
+    wattron(m_Win, A_DIM);
+    UiCursesText::Draw(m_Win, 0, 0, wcontext.c_str(), wcontext.size());
+    wattroff(m_Win, A_DIM);
+  }
+
+  for (int i = 0; i < textRows; ++i)
   {
     if ((i + yoffs) < (int)lines.size())
     {
       line = lines.at(i + yoffs).c_str();
       line.erase(std::remove(line.begin(), line.end(), EMOJI_PAD), line.end());
-      UiCursesText::Draw(m_Win, i, 0, line.c_str(), line.size());
+      UiCursesText::Draw(m_Win, i + contextRows, 0, line.c_str(), line.size());
     }
   }
 
@@ -65,7 +78,7 @@ void UiEntryView::Draw()
   std::wstring cursorPrefix = (cy < static_cast<int>(lines.size())) ? lines[cy].substr(0, cx) : L"";
   cursorPrefix.erase(std::remove(cursorPrefix.begin(), cursorPrefix.end(), EMOJI_PAD), cursorPrefix.end());
   m_CursX = std::min(std::max(0, m_W - 1), UiCursesText::Width(cursorPrefix));
-  m_CursY = (cy - yoffs);
+  m_CursY = (cy - yoffs) + contextRows;
 
   wmove(m_Win, m_CursY, m_CursX);
   UiCursesText::Refresh(m_Win);

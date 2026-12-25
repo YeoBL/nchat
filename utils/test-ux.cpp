@@ -263,6 +263,28 @@ void TestLineNavigation(UiModel& model)
   model.KeyHandler(UiKeyConfig::GetKey("cancel"));
 }
 
+void TestModeIndicator(UiModel& model)
+{
+  auto& impl = model.GetImpl();
+  assert(impl.GetModeTag().empty() && impl.GetModeContext().empty());
+  model.KeyHandler(UiKeyConfig::GetKey("up")); // empty draft: selects the newest message
+  assert(impl.GetModeTag() == "SELECT");
+  // The newest message is our own; one more step selects the contact's.
+  assert(impl.GetModeContext().find("Reply to you") != std::string::npos);
+  model.KeyHandler(UiKeyConfig::GetKey("up"));
+  const std::string context = impl.GetModeContext();
+  assert(context.find("Reply to Test alpha") != std::string::npos);
+  assert(context.find("First synthetic message") != std::string::npos);
+  assert(context.find("^X send") != std::string::npos);
+  Draw(model);
+  assert(OnScreen("[SELECT]"));
+  assert(OnScreen("Reply to Test alpha"));
+  model.KeyHandler(UiKeyConfig::GetKey("escape"));
+  assert(impl.GetModeTag().empty());
+  Draw(model);
+  assert(!OnScreen("Reply to Test alpha"));
+}
+
 void TestHelpShowsFunctionKeys(UiModel& model)
 {
   Draw(model);
@@ -347,6 +369,7 @@ int main()
     TestHelpShowsFunctionKeys(model);
     TestEscapeAndCancel(model);
     TestLineNavigation(model);
+    TestModeIndicator(model);
     model.Cleanup();
   }
 

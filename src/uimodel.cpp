@@ -340,6 +340,7 @@ void UiModel::Impl::EntryKeyHandler(wint_t p_Key)
     {
       messageOffset = std::min(messageOffset + 1, messageCount - 1);
       RequestMessagesCurrentChat();
+      UpdateStatus();
     }
     else
     {
@@ -391,6 +392,7 @@ void UiModel::Impl::EntryKeyHandler(wint_t p_Key)
       if (messageOffset > 0)
       {
         messageOffset = messageOffset - 1;
+        UpdateStatus();
       }
       else
       {
@@ -3780,6 +3782,50 @@ void UiModel::Impl::SetSelectMessageActive(bool p_SelectMessageActive)
   if (!p_SelectMessageActive) m_ReplyQuotes.erase(m_CurrentChat);
   SetHelpOffset(0);
   UpdateHelp();
+  UpdateStatus();
+}
+
+std::string UiModel::Impl::GetModeTag()
+{
+  if (GetEditMessageActive()) return "EDIT";
+  if (GetSelectMessageActive()) return "SELECT";
+  return "";
+}
+
+std::string UiModel::Impl::GetModeContext()
+{
+  static const bool modeHint = UiConfig::GetBool("entry_mode_hint");
+  if (!modeHint) return "";
+
+  const std::string send = UiKeyConfig::GetKeyDisplay("send_msg");
+  const std::string escape = UiKeyConfig::GetKeyDisplay("escape");
+  if (GetEditMessageActive())
+  {
+    return "\xe2\x9c\x8e Editing your message \xc2\xb7 " + send + " save \xc2\xb7 " + escape + " cancel";
+  }
+
+  if (!GetSelectMessageActive()) return "";
+
+  ChatMessage reply;
+  AddQuoteFromSelectedMessage(reply);
+  if (reply.quotedId.empty() && reply.quotedText.empty()) return "";
+
+  const std::string& profileId = m_CurrentChat.first;
+  std::string sender = "you";
+  const auto protocol = m_Protocols.find(profileId);
+  const std::string selfId = (protocol != m_Protocols.end() && protocol->second) ? protocol->second->GetSelfId() : "";
+  if (!reply.quotedSender.empty() && !IsContactSelf(profileId, reply.quotedSender) &&
+      (reply.quotedSender != selfId))
+  {
+    sender = GetContactListName(profileId, reply.quotedSender, true /*p_AllowId*/, true /*p_AllowAlias*/);
+  }
+
+  std::string text = reply.quotedText.substr(0, reply.quotedText.find('\n'));
+  if (text.empty()) text = "message";
+  text = StrUtil::ToString(StrUtil::TrimWString(StrUtil::ToWString(text), 40));
+  const bool customQuote = (m_ReplyQuotes.find(m_CurrentChat) != m_ReplyQuotes.end());
+  return "\xe2\x86\xb3 Reply to " + sender + ": \xe2\x80\x9c" + text + "\xe2\x80\x9d" +
+    (customQuote ? " (edited quote)" : "") + " \xc2\xb7 " + send + " send \xc2\xb7 " + escape + " cancel";
 }
 
 bool UiModel::Impl::GetListDialogActive()
@@ -3841,6 +3887,7 @@ void UiModel::Impl::SetEditMessageActive(bool p_EditMessageActive)
 
   SetHelpOffset(0);
   UpdateHelp();
+  UpdateStatus();
 }
 
 bool UiModel::Impl::GetFindMessageActive()
@@ -5946,6 +5993,18 @@ bool UiModel::GetSelectMessageActiveLocked()
 {
   nc_assert(m_ModelMutex.owns_lock());
   return GetImpl().GetSelectMessageActive();
+}
+
+std::string UiModel::GetModeTagLocked()
+{
+  nc_assert(m_ModelMutex.owns_lock());
+  return GetImpl().GetModeTag();
+}
+
+std::string UiModel::GetModeContextLocked()
+{
+  nc_assert(m_ModelMutex.owns_lock());
+  return GetImpl().GetModeContext();
 }
 
 void UiModel::DownloadAttachmentLocked(const std::string& p_ProfileId, const std::string& p_ChatId,

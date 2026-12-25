@@ -194,6 +194,8 @@ private:
     void OnKeyCancel();
     void OnKeyEscape();
     bool MoveEntryToLineEdge(bool p_Start);
+    std::string GetModeTag();
+    std::string GetModeContext();
     void LeaveSelectMessage();
     bool PreEditMsg(std::string& p_ProfileId, std::string& p_ChatId, std::string& p_MsgId,
                     std::string& p_MsgDialogText);
@@ -419,6 +421,8 @@ public:
   std::string GetProfileDisplayNameLocked(const std::string& p_ProfileId);
   std::string GetProfileSuffixLocked(const std::string& p_ProfileId);
   bool GetSelectMessageActiveLocked();
+  std::string GetModeTagLocked();
+  std::string GetModeContextLocked();
 
   void DownloadAttachmentLocked(const std::string& p_ProfileId, const std::string& p_ChatId, const std::string& p_MsgId,
                                 const std::string& p_FileId, DownloadFileAction p_DownloadFileAction);

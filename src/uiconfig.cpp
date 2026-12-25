@@ -92,6 +92,7 @@ void UiConfig::Init()
     { "typing_status_share", "1" },
     { "undo_clear_input", "1" },
     { "escape_delay_ms", "50" },
+    { "entry_mode_hint", "1" },
     { "unread_indicator", "*" },
   };
 
