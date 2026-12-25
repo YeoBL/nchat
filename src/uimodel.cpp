@@ -4353,7 +4353,38 @@ void UiModel::Impl::OnKeyCancel()
     return;
   }
 
+  // Leaving message selection is the expected meaning of cancel there; clearing
+  // the draft from select mode lost text the user could not see being typed.
+  if (GetSelectMessageActive())
+  {
+    LeaveSelectMessage();
+    return;
+  }
+
   Clear(true /*p_AllowUndo*/);
+}
+
+void UiModel::Impl::OnKeyEscape()
+{
+  AnyUserKeyInput();
+  // Cancel the innermost state only. Escape never clears or sends a draft.
+  if (GetEditMessageActive())
+  {
+    SetEditMessageActive(false);
+    UpdateEntry();
+  }
+  else if (GetSelectMessageActive())
+  {
+    LeaveSelectMessage();
+  }
+}
+
+void UiModel::Impl::LeaveSelectMessage()
+{
+  ResetMessageOffset();
+  SetSelectMessageActive(false);
+  UpdateHistory();
+  UpdateEntry();
 }
 
 std::string UiModel::Impl::EntryStrToSendStr(const std::wstring& p_EntryStr)
@@ -5228,6 +5259,7 @@ void UiModel::KeyHandler(wint_t p_Key)
   static wint_t keyPin = UiKeyConfig::GetKey("pin");
   static wint_t keyEditMsg = UiKeyConfig::GetKey("edit_msg");
   static wint_t keyCancel = UiKeyConfig::GetKey("cancel");
+  static wint_t keyEscape = UiKeyConfig::GetKey("escape");
 
   static wint_t keyOpen = UiKeyConfig::GetKey("open");
   static wint_t keyOpenLink = UiKeyConfig::GetKey("open_link");
@@ -5480,6 +5512,11 @@ void UiModel::KeyHandler(wint_t p_Key)
   {
     std::unique_lock<owned_mutex> lock(m_ModelMutex);
     GetImpl().OnKeyCancel();
+  }
+  else if (p_Key == keyEscape)
+  {
+    std::unique_lock<owned_mutex> lock(m_ModelMutex);
+    GetImpl().OnKeyEscape();
   }
   else if (p_Key == keyDecreaseListWidth)
   {

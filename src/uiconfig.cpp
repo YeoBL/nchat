@@ -91,6 +91,7 @@ void UiConfig::Init()
     { "transcribe_app", "" },
     { "typing_status_share", "1" },
     { "undo_clear_input", "1" },
+    { "escape_delay_ms", "50" },
     { "unread_indicator", "*" },
   };
 

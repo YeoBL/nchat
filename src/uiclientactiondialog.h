@@ -139,7 +139,7 @@ public:
 private:
   void HandleKey(wint_t key)
   {
-    if (key == UiKeyConfig::GetKey("cancel") || key == UiKeyConfig::GetKey("quit"))
+    if (UiKeyConfig::IsCancelKey(key) || key == UiKeyConfig::GetKey("quit"))
       m_Running = false;
     else if (key == 14) m_Entry.insert(m_Pos++, 1, L'\n'); // Ctrl-N also works when Enter is configured as LF.
     else if (key == UiKeyConfig::GetKey("paste"))

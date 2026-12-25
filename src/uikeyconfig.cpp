@@ -189,6 +189,7 @@ void UiKeyConfig::Init(bool p_MapKeys)
   const std::map<std::string, std::string> defaultConfig =
   {
     { "cancel", "KEY_CTRLC" },
+    { "escape", "KEY_ESC" },
     { "clear", "KEY_CTRLC" },
     { "quit", "KEY_CTRLQ" },
     { "left", "KEY_LEFT" },
@@ -417,6 +418,13 @@ bool UiKeyConfig::IsTextKey(int p_Key)
   if (p_Key >= GetFunctionKeyOffset()) return false;
   if ((p_Key >= 0xF300) && (p_Key < NextVirtualKeyCode())) return false;
   return true;
+}
+
+bool UiKeyConfig::IsCancelKey(int p_Key)
+{
+  static const int keyCancel = GetKey("cancel");
+  static const int keyEscape = GetKey("escape");
+  return (p_Key == keyCancel) || (p_Key == keyEscape);
 }
 
 std::string UiKeyConfig::GetKeyDisplay(const std::string& p_Func)

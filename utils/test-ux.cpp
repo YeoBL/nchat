@@ -195,6 +195,42 @@ void TestUnboundKeysAreIgnored(UiModel& model)
   model.KeyHandler(UiKeyConfig::GetKey("cancel"));
 }
 
+void TestEscapeAndCancel(UiModel& model)
+{
+  auto& impl = model.GetImpl();
+  Type(model, L"draft");
+  model.KeyHandler(UiKeyConfig::GetKey("escape")); // nothing to cancel: keep draft
+  assert(Entry(model) == L"draft");
+
+  // Enter select mode from the start of the draft, then Escape leaves it.
+  for (int i = 0; i < 5; ++i) model.KeyHandler(UiKeyConfig::GetKey("left"));
+  model.KeyHandler(UiKeyConfig::GetKey("up"));
+  assert(impl.GetSelectMessageActive());
+  model.KeyHandler(UiKeyConfig::GetKey("escape"));
+  assert(!impl.GetSelectMessageActive());
+  assert(Entry(model) == L"draft");
+
+  // Ctrl-C in select mode leaves selection instead of clearing the draft.
+  model.KeyHandler(UiKeyConfig::GetKey("up"));
+  assert(impl.GetSelectMessageActive());
+  model.KeyHandler(UiKeyConfig::GetKey("cancel"));
+  assert(!impl.GetSelectMessageActive());
+  assert(Entry(model) == L"draft");
+
+  // Escape closes a list dialog without choosing anything.
+  const std::string chat = model.GetCurrentChatLocked().second;
+  Key("Go to Chat", "escape");
+  model.KeyHandler(UiKeyConfig::GetKey("goto_chat"));
+  assert(input.empty());
+  assert(model.GetCurrentChatLocked().second == chat);
+  assert(Entry(model) == L"draft");
+
+  model.KeyHandler(UiKeyConfig::GetKey("cancel"));
+  assert(Entry(model).empty());
+  model.KeyHandler(UiKeyConfig::GetKey("cancel"));
+  model.KeyHandler(UiKeyConfig::GetKey("cancel"));
+}
+
 void TestHelpShowsFunctionKeys(UiModel& model)
 {
   Draw(model);
@@ -277,6 +313,7 @@ int main()
     Populate(model, protocol);
     TestUnboundKeysAreIgnored(model);
     TestHelpShowsFunctionKeys(model);
+    TestEscapeAndCancel(model);
     model.Cleanup();
   }
 

@@ -25,6 +25,8 @@ public:
   // True for keys that may be typed as text. Function keys and the private
   // codes reserved for Alt/Option sequences are commands, never characters.
   static bool IsTextKey(int p_Key);
+  // Cancel (Ctrl-C by default) or Escape: either closes a dialog.
+  static bool IsCancelKey(int p_Key);
   // Short user-facing name of the key bound to an action, e.g. "F2", "^X" or
   // "⌥S". Empty when the action is unbound or its key has no short name.
   static std::string GetKeyDisplay(const std::string& p_Func);

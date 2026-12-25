@@ -192,6 +192,8 @@ private:
     void Copy();
     void Paste();
     void OnKeyCancel();
+    void OnKeyEscape();
+    void LeaveSelectMessage();
     bool PreEditMsg(std::string& p_ProfileId, std::string& p_ChatId, std::string& p_MsgId,
                     std::string& p_MsgDialogText);
     void StartEditMsg(const std::string& p_ProfileId, const std::string& p_ChatId, const std::string& p_MsgId);
