@@ -3856,6 +3856,7 @@ std::string UiModel::Impl::GetModeContext()
 {
   static const bool modeHint = UiConfig::GetBool("entry_mode_hint");
   if (!modeHint) return "";
+  if (!GetEditMessageActive() && !GetSelectMessageActive()) return "";
 
   const std::string send = UiKeyConfig::GetKeyDisplay("send_msg");
   const std::string escape = UiKeyConfig::GetKeyDisplay("escape");

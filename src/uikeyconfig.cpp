@@ -8,6 +8,7 @@
 #include "uikeyconfig.h"
 
 #include <algorithm>
+#include <stdexcept>
 
 #include <ncurses.h>
 
@@ -437,7 +438,15 @@ std::string UiKeyConfig::GetKeyDisplay(const std::string& p_Func)
 {
   if (p_Func == "abc") return "abc";
 
-  return GetKeyNameDisplay(GetStr(p_Func));
+  // Display only: an action missing from the loaded config has no key name.
+  try
+  {
+    return GetKeyNameDisplay(GetStr(p_Func));
+  }
+  catch (const std::out_of_range&)
+  {
+    return "";
+  }
 }
 
 std::string UiKeyConfig::GetKeyNameDisplay(const std::string& p_KeyName)
