@@ -382,9 +382,23 @@ void TestHelpShowsFunctionKeys(UiModel& model)
     model.KeyHandler(UiKeyConfig::GetKey("other_commands_help"));
     Draw(model);
   }
-  assert(pages.find("F2 ") != std::string::npos);
-  assert(pages.find("F3 ") != std::string::npos);
-  assert(pages.find("F6 ") != std::string::npos);
+  assert(pages.find("F1 All commands") != std::string::npos);
+  assert(pages.find("F2 Tools") != std::string::npos);
+  assert(pages.find("F3 Search all") != std::string::npos);
+  assert(pages.find("F7 Receipts on/off") != std::string::npos);
+  assert(pages.find("^X Send") != std::string::npos);
+  assert(pages.find("JumpUnrd") == std::string::npos); // no cryptic labels left
+
+  // At 160 columns the default hints fit on one line, so there are no pages.
+  // The F1 hint is on every page, even when the bar has to page.
+  assert(Row(LINES - 1).find("F1 All commands") != std::string::npos);
+
+  // Select mode shows message actions and how to leave.
+  model.KeyHandler(UiKeyConfig::GetKey("up"));
+  Draw(model);
+  assert(Row(LINES - 1).find("^X Reply") != std::string::npos);
+  assert(Row(LINES - 1).find("Esc Done") != std::string::npos);
+  model.KeyHandler(UiKeyConfig::GetKey("escape"));
 }
 }
 
