@@ -98,6 +98,8 @@ void UiConfig::Init()
     { "list_show_time", "1" },
     { "list_service_marker", "1" },
     { "top_status_per_account", "1" },
+    { "history_date_divider", "1" },
+    { "history_unread_divider", "1" },
     { "unread_indicator", "*" },
   };
 

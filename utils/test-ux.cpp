@@ -24,6 +24,7 @@
 #include "uikeyconfig.h"
 #include "uicommandpalette.h"
 #include "uimodel.h"
+#include "uihistoryview.h"
 #include "uilistview.h"
 #include "uitopview.h"
 #include "uiview.h"
@@ -416,6 +417,56 @@ void TestPerAccountStatus()
   model.Cleanup();
 }
 
+void TestHistoryDividers()
+{
+  const int64_t day = 24LL * 3600 * 1000;
+  const int64_t now = (int64_t)time(nullptr) * 1000;
+  assert(UiHistoryView::DividerText(now, now - 60000, false, now).empty() ||
+         UiHistoryView::DividerText(now, now - 60000, false, now) == "Today"); // only if minute crossed midnight
+  assert(UiHistoryView::DividerText(now, now - 2 * day, false, now) == "Today");
+  assert(UiHistoryView::DividerText(now - day, now - 3 * day, false, now) == "Yesterday");
+  const std::string older = UiHistoryView::DividerText(now - 4 * day, now - 9 * day, false, now);
+  assert(!older.empty() && older != "Today" && older != "Yesterday");
+  assert(UiHistoryView::DividerText(now, now, true, now) == "New messages");
+  assert(UiHistoryView::DividerText(now, now - 2 * day, true, now) == "New messages \xc2\xb7 Today");
+  assert(UiHistoryView::DividerText(0, 0, false, now).empty());
+
+  // In a chat: an older message from days ago gets a date row, and unread
+  // messages present when the chat opened get a "New messages" row.
+  auto protocol = std::make_shared<FakeProtocol>();
+  UiModel model;
+  model.AddProtocol(protocol);
+  model.Init();
+  auto contacts = std::make_shared<NewContactsNotify>(Profile);
+  ContactInfo contact;
+  contact.id = "gamma";
+  contact.name = "Test gamma";
+  contacts->contactInfos.push_back(contact);
+  model.MessageHandler(contacts);
+  auto chats = std::make_shared<NewChatsNotify>(Profile);
+  chats->success = true;
+  ChatInfo chat;
+  chat.id = "gamma";
+  chat.lastMessageTime = now;
+  chats->chatInfos.push_back(chat);
+  model.MessageHandler(chats);
+  auto messages = std::make_shared<NewMessagesNotify>(Profile);
+  messages->success = true;
+  messages->chatId = "gamma";
+  messages->cached = true;
+  messages->chatMessages = { Message("g1", "gamma", "Old read message", now - 3 * day, true),
+                             Message("g2", "gamma", "Fresh unread message", now - 1000, false) };
+  model.MessageHandler(messages);
+  Draw(model);
+  assert(OnScreen("New messages"));
+  assert(OnScreen("Today"));
+  if (getenv("UX_DUMP2")) std::cerr << ScreenText();
+  // Drawing marked the message read; the divider stays where it was.
+  Draw(model);
+  assert(OnScreen("New messages"));
+  model.Cleanup();
+}
+
 void TestHelpShowsFunctionKeys(UiModel& model)
 {
   Draw(model);
@@ -521,6 +572,7 @@ int main()
     model.Cleanup();
   }
   TestPerAccountStatus();
+  TestHistoryDividers();
 
   endwin();
   delscreen(terminal);
