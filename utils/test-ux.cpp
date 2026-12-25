@@ -25,7 +25,9 @@
 #include "uicommandpalette.h"
 #include "uimodel.h"
 #include "uilistview.h"
+#include "uitopview.h"
 #include "uiview.h"
+#include "status.h"
 
 namespace {
 const std::string Profile = "Telegram_offline_ux_test";
@@ -391,6 +393,29 @@ void TestChatList(UiModel& model)
   if (getenv("UX_DUMP")) std::cerr << ScreenText();
 }
 
+void TestPerAccountStatus()
+{
+  assert(UiTopView::AccountLabel("WhatsAppMd_+1") == "WA");
+  assert(UiTopView::AccountLabel("Telegram_+1") == "TG");
+
+  const std::string whatsapp = "WhatsAppMd_offline_ux_test";
+  MessageCache::AddProfile(whatsapp, false, 1, false, false);
+  auto telegram = std::make_shared<FakeProtocol>();
+  auto wa = std::make_shared<FakeProtocol>();
+  wa->profile = whatsapp;
+  UiModel model;
+  model.AddProtocol(wa);
+  Populate(model, telegram);
+  Status::Set(Profile, Status::FlagOnline);
+  Status::Clear(whatsapp, Status::FlagOnline);
+  Status::Set(whatsapp, Status::FlagOffline);
+  model.GetImpl().m_View->Draw();
+  const std::string top = Row(0);
+  assert(top.find("TG Online") != std::string::npos);
+  assert(top.find("WA Offline") != std::string::npos);
+  model.Cleanup();
+}
+
 void TestHelpShowsFunctionKeys(UiModel& model)
 {
   Draw(model);
@@ -495,6 +520,7 @@ int main()
     TestChatList(model);
     model.Cleanup();
   }
+  TestPerAccountStatus();
 
   endwin();
   delscreen(terminal);

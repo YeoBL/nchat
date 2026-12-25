@@ -7,6 +7,8 @@
 
 #pragma once
 
+#include <string>
+
 #include "uiviewbase.h"
 
 class UiTopView : public UiViewBase
@@ -15,4 +17,6 @@ public:
   UiTopView(const UiViewParams& p_Params);
 
   virtual void Draw();
+
+  static std::string AccountLabel(const std::string& p_ProfileId);
 };

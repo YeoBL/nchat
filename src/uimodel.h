@@ -438,6 +438,7 @@ public:
   void FetchCachedMessageLocked(const std::string& p_ProfileId, const std::string& p_ChatId,
                                 const std::string& p_MsgId);
   bool IsMultipleProfilesLocked();
+  std::vector<std::string> GetProfileIdsLocked();
   void MarkReadLocked(const std::string& p_ProfileId, const std::string& p_ChatId, const std::string& p_MsgId,
                       bool p_WasUnread);
   void OnStatusUpdateLocked(uint32_t p_Status);

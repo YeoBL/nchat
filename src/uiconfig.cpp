@@ -97,6 +97,7 @@ void UiConfig::Init()
     { "list_width_auto", "1" },
     { "list_show_time", "1" },
     { "list_service_marker", "1" },
+    { "top_status_per_account", "1" },
     { "unread_indicator", "*" },
   };
 

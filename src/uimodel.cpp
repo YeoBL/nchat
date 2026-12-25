@@ -6173,6 +6173,19 @@ bool UiModel::IsMultipleProfilesLocked()
   return GetImpl().IsMultipleProfiles();
 }
 
+std::vector<std::string> UiModel::GetProfileIdsLocked()
+{
+  nc_assert(m_ModelMutex.owns_lock());
+  std::vector<std::string> profileIds;
+  for (const auto& protocol : GetImpl().m_Protocols)
+  {
+    profileIds.push_back(protocol.first);
+  }
+
+  std::sort(profileIds.begin(), profileIds.end());
+  return profileIds;
+}
+
 void UiModel::MarkReadLocked(const std::string& p_ProfileId, const std::string& p_ChatId, const std::string& p_MsgId,
                              bool p_WasUnread)
 {

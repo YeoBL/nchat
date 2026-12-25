@@ -20,6 +20,14 @@ UiTopView::UiTopView(const UiViewParams& p_Params)
 {
 }
 
+std::string UiTopView::AccountLabel(const std::string& p_ProfileId)
+{
+  if (p_ProfileId.rfind("WhatsApp", 0) == 0) return "WA";
+  if (p_ProfileId.rfind("Telegram", 0) == 0) return "TG";
+  if (p_ProfileId.rfind("Signal", 0) == 0) return "SG";
+  return p_ProfileId.substr(0, p_ProfileId.find('_'));
+}
+
 void UiTopView::Draw()
 {
   static const bool awayStatusIndication = UiConfig::GetBool("away_status_indication");
@@ -30,6 +38,24 @@ void UiTopView::Draw()
   uint32_t status = Status::Get(statusMask);
   m_Dirty |= (status != lastStatus);
   lastStatus = status;
+
+  // With several accounts, show each one's own state so one account dropping
+  // offline is not hidden behind another being online.
+  static const bool perAccount = UiConfig::GetBool("top_status_per_account");
+  std::string accountsStr;
+  const std::vector<std::string> profileIds = perAccount ? m_Model->GetProfileIdsLocked() : std::vector<std::string>();
+  if (profileIds.size() > 1)
+  {
+    for (const auto& profileId : profileIds)
+    {
+      if (!accountsStr.empty()) accountsStr += " \xc2\xb7 ";
+      accountsStr += AccountLabel(profileId) + " " + Status::ToString(Status::GetProfileFlags(profileId) & statusMask);
+    }
+  }
+
+  static std::string lastAccountsStr;
+  m_Dirty |= (accountsStr != lastAccountsStr);
+  lastAccountsStr = accountsStr;
 
   if (!m_Dirty) return;
   m_Dirty = false;
@@ -66,7 +92,7 @@ void UiTopView::Draw()
 
   static const bool topShowVersion = UiConfig::GetBool("top_show_version");
   static const std::string appNameVersion = AppUtil::GetAppName(topShowVersion);
-  const std::string statusStr = Status::ToString(status) + statusSuffixStr;
+  const std::string statusStr = (accountsStr.empty() ? Status::ToString(status) : accountsStr) + statusSuffixStr;
   std::wstring topWStrLeft = StrUtil::ToWString(std::string(topPadLeft, ' ') + appNameVersion);
   std::wstring topWStrRight = StrUtil::ToWString(statusStr + std::string(topPadRight, ' '));
   int topStrLeftWidth = StrUtil::WStringWidth(topWStrLeft);
