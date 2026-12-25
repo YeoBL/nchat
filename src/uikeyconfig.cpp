@@ -233,6 +233,7 @@ void UiKeyConfig::Init(bool p_MapKeys)
     { "message_info", "\\33\\155" }, // alt/opt-m
     { "poll", "\\33\\157" }, // alt/opt-o
     { "attachments", "\\33\\106" }, // alt/opt-shift-f
+    { "command_palette", "KEY_F1" },
     { "client_actions", "KEY_F2" },
     { "global_search", "KEY_F3" },
     { "folders", "KEY_F4" },

@@ -200,6 +200,7 @@ private:
     bool HasUnreadIncoming(const std::string& p_ProfileId, const std::string& p_ChatId);
     std::string GetModeContext();
     void LeaveSelectMessage();
+    void SelectNewestMessage();
     bool PreEditMsg(std::string& p_ProfileId, std::string& p_ChatId, std::string& p_MsgId,
                     std::string& p_MsgDialogText);
     void StartEditMsg(const std::string& p_ProfileId, const std::string& p_ChatId, const std::string& p_MsgId);
@@ -482,6 +483,7 @@ private:
   void OnKeyEditMsg();
   void OnKeyQuit();
   void OnKeyHistoryOldest();
+  void OnKeyCommandPalette();
   void OnKeyExtCall();
   void OnKeyAutoCompose();
   void OnKeySelectMention();

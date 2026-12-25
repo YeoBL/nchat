@@ -22,6 +22,7 @@
 #include "uiconfig.h"
 #include "uicontroller.h"
 #include "uikeyconfig.h"
+#include "uicommandpalette.h"
 #include "uimodel.h"
 #include "uiview.h"
 
@@ -325,6 +326,51 @@ void TestReadReceiptsMode(UiModel& model, FakeProtocol& protocol)
   assert(impl.GetModeTag().empty());
 }
 
+void TestCommandPalette(UiModel& model)
+{
+  auto& impl = model.GetImpl();
+  // Every command names a real key.conf action (or a palette-only one).
+  for (const auto& command : UiCommands())
+  {
+    assert(command.action == "select_message" || !UiKeyConfig::GetStr(command.action).empty());
+  }
+
+  // Searching by a synonym finds the command and shows its live key.
+  RawKey("Commands and keys", 0);
+  for (const char c : std::string("receipts seen")) RawKey("", (wint_t)c);
+  RawKey("Read receipts / message info", UiKeyConfig::GetKey("escape"));
+  model.KeyHandler(UiKeyConfig::GetKey("command_palette"));
+  assert(input.empty());
+
+  // Running a command from the palette: "line start" moves the cursor.
+  Type(model, L"abc");
+  RawKey("Commands and keys", 0);
+  for (const char c : std::string("start of line")) RawKey("", (wint_t)c);
+  RawKey("^B", UiKeyConfig::GetKey("ok"));
+  model.KeyHandler(UiKeyConfig::GetKey("command_palette"));
+  assert(input.empty());
+  assert(impl.m_EntryPos[Profile]["alpha"] == 0);
+
+  // Message commands say they need a selection until one exists.
+  RawKey("Commands and keys", 0);
+  for (const char c : std::string("react")) RawKey("", (wint_t)c);
+  RawKey("(select a message first)", UiKeyConfig::GetKey("escape"));
+  model.KeyHandler(UiKeyConfig::GetKey("command_palette"));
+  assert(input.empty());
+
+  // "Select a message" works from the palette and keeps the draft.
+  RawKey("Commands and keys", 0);
+  for (const char c : std::string("select a message")) RawKey("", (wint_t)c);
+  RawKey("Select a message", UiKeyConfig::GetKey("ok"));
+  model.KeyHandler(UiKeyConfig::GetKey("command_palette"));
+  assert(impl.GetSelectMessageActive());
+  assert(Entry(model) == L"abc");
+  model.KeyHandler(UiKeyConfig::GetKey("escape"));
+  model.KeyHandler(UiKeyConfig::GetKey("cancel"));
+  model.KeyHandler(UiKeyConfig::GetKey("cancel"));
+  model.KeyHandler(UiKeyConfig::GetKey("cancel"));
+}
+
 void TestHelpShowsFunctionKeys(UiModel& model)
 {
   Draw(model);
@@ -411,6 +457,7 @@ int main()
     TestLineNavigation(model);
     TestModeIndicator(model);
     TestReadReceiptsMode(model, *protocol);
+    TestCommandPalette(model);
     model.Cleanup();
   }
 

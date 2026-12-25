@@ -42,6 +42,7 @@
 #include "uidialog.h"
 #include "uiattachmentlistdialog.h"
 #include "uiclientactiondialog.h"
+#include "uicommandpalette.h"
 #include "featuremedia.h"
 #include "featureutil.h"
 #include "presencecontacts.h"
@@ -4515,6 +4516,16 @@ void UiModel::Impl::OnKeyEscape()
   }
 }
 
+void UiModel::Impl::SelectNewestMessage()
+{
+  if (GetEditMessageActive()) return;
+  if (m_Messages[m_CurrentChat.first][m_CurrentChat.second].empty()) return;
+
+  ResetMessageOffset();
+  SetSelectMessageActive(true);
+  UpdateHistory();
+}
+
 void UiModel::Impl::LeaveSelectMessage()
 {
   ResetMessageOffset();
@@ -5399,6 +5410,7 @@ void UiModel::KeyHandler(wint_t p_Key)
   static wint_t keyCancel = UiKeyConfig::GetKey("cancel");
   static wint_t keyEscape = UiKeyConfig::GetKey("escape");
   static wint_t keyToggleReadReceipts = UiKeyConfig::GetKey("toggle_read_receipts");
+  static wint_t keyCommandPalette = UiKeyConfig::GetKey("command_palette");
   static wint_t keyMarkRead = UiKeyConfig::GetKey("mark_read");
 
   static wint_t keyOpen = UiKeyConfig::GetKey("open");
@@ -5665,6 +5677,10 @@ void UiModel::KeyHandler(wint_t p_Key)
     std::unique_lock<owned_mutex> lock(m_ModelMutex);
     GetImpl().OnKeyEscape();
   }
+  else if (p_Key == keyCommandPalette)
+  {
+    OnKeyCommandPalette();
+  }
   else if (p_Key == keyToggleReadReceipts)
   {
     std::unique_lock<owned_mutex> lock(m_ModelMutex);
@@ -5736,6 +5752,56 @@ void UiModel::KeyHandler(wint_t p_Key)
   {
     std::unique_lock<owned_mutex> lock(m_ModelMutex);
     GetImpl().EntryKeyHandler(p_Key);
+  }
+}
+
+void UiModel::OnKeyCommandPalette()
+{
+  bool selectActive = false;
+  bool readReceipts = true;
+  {
+    std::unique_lock<owned_mutex> lock(m_ModelMutex);
+    GetImpl().AnyUserKeyInput();
+    selectActive = GetImpl().GetSelectMessageActive() && !GetImpl().GetEditMessageActive();
+    readReceipts = GetImpl().m_ReadReceipts;
+  }
+
+  // Open modal dialog without model mutex held
+  std::string action;
+  {
+    UiDialogParams params(this, "Commands and keys: type to search, Enter runs", 0.8, 0.8);
+    UiCommandPalette dialog(params, selectActive, readReceipts);
+    if (dialog.Run())
+    {
+      action = dialog.GetSelectedAction();
+    }
+  }
+
+  {
+    std::unique_lock<owned_mutex> lock(m_ModelMutex);
+    GetImpl().ReinitView();
+  }
+
+  if (action.empty()) return;
+
+  if (action == "toggle_top")
+  {
+    std::unique_lock<owned_mutex> lock(m_ModelMutex);
+    GetImpl().OnKeyToggleTop();
+    return;
+  }
+
+  if (action == "select_message")
+  {
+    std::unique_lock<owned_mutex> lock(m_ModelMutex);
+    GetImpl().SelectNewestMessage();
+    return;
+  }
+
+  const int key = UiKeyConfig::GetKey(action);
+  if ((key > 0) && (key != UiKeyConfig::GetKey("command_palette")))
+  {
+    KeyHandler(key);
   }
 }
 
