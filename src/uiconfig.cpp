@@ -94,6 +94,9 @@ void UiConfig::Init()
     { "escape_delay_ms", "50" },
     { "entry_mode_hint", "1" },
     { "read_receipts", "1" },
+    { "list_width_auto", "1" },
+    { "list_show_time", "1" },
+    { "list_service_marker", "1" },
     { "unread_indicator", "*" },
   };
 

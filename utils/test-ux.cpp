@@ -24,6 +24,7 @@
 #include "uikeyconfig.h"
 #include "uicommandpalette.h"
 #include "uimodel.h"
+#include "uilistview.h"
 #include "uiview.h"
 
 namespace {
@@ -371,6 +372,25 @@ void TestCommandPalette(UiModel& model)
   model.KeyHandler(UiKeyConfig::GetKey("cancel"));
 }
 
+void TestChatList(UiModel& model)
+{
+  assert(UiListView::ServiceMarker("WhatsAppMd_+1") == "W");
+  assert(UiListView::ServiceMarker("Telegram_+1") == "T");
+  const int64_t nowMs = (int64_t)time(nullptr) * 1000;
+  const std::string today = UiListView::ShortTime(nowMs);
+  assert(today.size() == 5 && today[2] == ':');
+  assert(UiListView::ShortTime(nowMs - 3LL * 24 * 3600 * 1000).size() == 3); // weekday
+  assert(UiListView::ShortTime(0).empty());
+
+  // 160 columns: the automatic width is wider than the configured 14.
+  assert(model.GetImpl().m_View->GetEffectiveListWidth() == 22);
+  Draw(model);
+  // Unread chat gets the indicator before its time; names have room.
+  assert(OnScreen("Test alpha"));
+  assert(OnScreen("Test beta"));
+  if (getenv("UX_DUMP")) std::cerr << ScreenText();
+}
+
 void TestHelpShowsFunctionKeys(UiModel& model)
 {
   Draw(model);
@@ -472,6 +492,7 @@ int main()
     TestModeIndicator(model);
     TestReadReceiptsMode(model, *protocol);
     TestCommandPalette(model);
+    TestChatList(model);
     model.Cleanup();
   }
 

@@ -419,6 +419,7 @@ public:
   std::wstring GetEntryStrLocked();
   int GetHelpOffsetLocked();
   int64_t GetLastMessageTimeLocked(const std::string& p_ProfileId, const std::string& p_ChatId);
+  ChatInfo GetChatInfoLocked(const std::string& p_ProfileId, const std::string& p_ChatId);
   bool GetListDialogActiveLocked();
   bool GetFileListDialogActiveLocked();
   bool GetMessageDialogActiveLocked();

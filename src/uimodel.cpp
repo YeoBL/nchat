@@ -5992,6 +5992,14 @@ void UiModel::SetTerminalActive(bool p_TerminalActive)
   GetImpl().SetTerminalActive(p_TerminalActive);
 }
 
+ChatInfo UiModel::GetChatInfoLocked(const std::string& p_ProfileId, const std::string& p_ChatId)
+{
+  nc_assert(m_ModelMutex.owns_lock());
+  const auto& profileChats = GetImpl().m_ChatInfos[p_ProfileId];
+  const auto it = profileChats.find(p_ChatId);
+  return (it != profileChats.end()) ? it->second : ChatInfo();
+}
+
 bool UiModel::GetChatIsUnreadLocked(const std::string& p_ProfileId, const std::string& p_ChatId)
 {
   nc_assert(m_ModelMutex.owns_lock());
