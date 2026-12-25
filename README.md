@@ -67,11 +67,20 @@ Command-line Options:
 
 Interactive Commands:
 
+Press F1 inside nchat for a searchable list of every command with its
+current key (Enter runs it). The lists below are the defaults.
+
+    F1          all commands and keys (search, Enter runs)
     F2          account tools, topics, stories/status, recording and more
     F3          search cached messages across chats with filters
     F4          local chat folders
     F5          local bookmarks
     F6          select multiple messages and review bulk actions
+    F7          read receipts on/off (default on; saved as read_receipts)
+    F8          mark current chat read (useful with receipts off)
+    Esc         cancel: close dialog, stop editing, leave message selection
+    Alt-<       oldest message (loads full history)
+    Alt->       newest message
     PageDn      history next page
     PageUp      history previous page
     Tab         next chat
@@ -80,14 +89,14 @@ Interactive Commands:
     Ctrl-g      toggle show help bar
     Ctrl-l      toggle show contact list
     Ctrl-n      goto chat
-    Ctrl-p      toggle show top bar
+    Ctrl-p      jump to pinned message
     Ctrl-q      quit
     Ctrl-s      insert emoji
     Ctrl-t      send file
     Ctrl-x      send message
     Ctrl-y      toggle show emojis
     KeyUp       select message
-    Alt-@       insert mention
+    Alt-2       insert mention
     Alt-m       message info (select one of your sent messages first)
     Alt-a       archive current chat
     Alt-d       delete/leave current chat
@@ -122,9 +131,11 @@ Interactive Commands for Selected Message:
 
 Interactive Commands for Text Input:
 
-    Ctrl-a      move cursor to start of line
-    Ctrl-c      clear input buffer
-    Ctrl-e      move cursor to end of line
+    Ctrl-a      move cursor to start of line (taken by GNU Screen)
+    Ctrl-b      move cursor to start of line (Cmd-Left with kitty-nchat.conf)
+    Ctrl-c      clear input buffer, or leave message selection
+    Ctrl-e      move cursor to end of line (Cmd-Right with kitty-nchat.conf)
+    Home/End    start/end of line; press again to jump to oldest/newest message
     Ctrl-k      delete from cursor to end of line
     Ctrl-u      delete from cursor to start of line
     Alt-Left    move cursor backward one word

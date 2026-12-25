@@ -826,9 +826,10 @@ On this Mac, Option means Alt and F-keys may require Fn. Select a message before
 using a message action. Common controls include Tab/Shift-Tab for next/previous
 chat, Ctrl+Q to quit, Ctrl+V for an attachment, Option+M for receipts,
 Option+O for polls and Option+Shift+S for reaction identities. Actual bindings
-come from `/Users/bingl/.config/nchat/key.conf`. The README's Ctrl+A/Ctrl+E
-line-start/end descriptions should be checked against the active config, whose
-home/end actions currently use KEY_HOME/KEY_END. Ctrl+C clears the composer.
+come from `/Users/bingl/.config/nchat/key.conf`. F1 lists every command with its
+live key. GNU Screen takes Ctrl+A, so line start is Ctrl+B (Cmd+Left in Kitty)
+and line end Ctrl+E (Cmd+Right). Escape cancels; Ctrl+C clears the composer or
+leaves message selection. F7 toggles read receipts and F8 marks a chat read.
 
 In the widget, Command+Enter sends and Control+Command+Enter sends then marks the
 captured chat messages read after acceptance. Plain Enter inserts a newline.
