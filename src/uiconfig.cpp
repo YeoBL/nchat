@@ -93,6 +93,7 @@ void UiConfig::Init()
     { "undo_clear_input", "1" },
     { "escape_delay_ms", "50" },
     { "entry_mode_hint", "1" },
+    { "read_receipts", "1" },
     { "unread_indicator", "*" },
   };
 

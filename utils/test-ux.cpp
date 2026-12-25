@@ -268,7 +268,7 @@ void TestModeIndicator(UiModel& model)
   auto& impl = model.GetImpl();
   assert(impl.GetModeTag().empty() && impl.GetModeContext().empty());
   model.KeyHandler(UiKeyConfig::GetKey("up")); // empty draft: selects the newest message
-  assert(impl.GetModeTag() == "SELECT");
+  assert(impl.GetModeTag() == "[SELECT]");
   // The newest message is our own; one more step selects the contact's.
   assert(impl.GetModeContext().find("Reply to you") != std::string::npos);
   model.KeyHandler(UiKeyConfig::GetKey("up"));
@@ -283,6 +283,46 @@ void TestModeIndicator(UiModel& model)
   assert(impl.GetModeTag().empty());
   Draw(model);
   assert(!OnScreen("Reply to Test alpha"));
+}
+
+void AddIncoming(UiModel& model, const std::string& p_Id, int64_t p_Time)
+{
+  auto messages = std::make_shared<NewMessagesNotify>(Profile);
+  messages->success = true;
+  messages->chatId = "alpha";
+  messages->chatMessages = { Message(p_Id, "alpha", "Unread synthetic " + p_Id, p_Time, false) };
+  model.MessageHandler(messages);
+}
+
+void TestReadReceiptsMode(UiModel& model, FakeProtocol& protocol)
+{
+  auto& impl = model.GetImpl();
+  assert(impl.m_ReadReceipts); // default: send receipts as before
+  model.KeyHandler(UiKeyConfig::GetKey("toggle_read_receipts"));
+  assert(!impl.m_ReadReceipts && !UiConfig::GetBool("read_receipts"));
+
+  const int before = protocol.Count(MarkMessageReadRequestType);
+  AddIncoming(model, "u1", 3000);
+  Draw(model);
+  model.KeyHandler(UiKeyConfig::GetKey("end"));
+  Draw(model);
+  assert(protocol.Count(MarkMessageReadRequestType) == before);
+  assert(!impl.m_Messages[Profile]["alpha"]["u1"].isRead);
+  assert(impl.GetModeTag().find("RECEIPTS OFF: F8 marks read") != std::string::npos);
+  assert(OnScreen("[RECEIPTS OFF: F8 marks read]"));
+
+  model.KeyHandler(UiKeyConfig::GetKey("mark_read"));
+  assert(protocol.Count(MarkMessageReadRequestType) == before + 1);
+  assert(impl.m_Messages[Profile]["alpha"]["u1"].isRead);
+  assert(impl.GetModeTag() == "[RECEIPTS OFF]");
+
+  // Back on: what is on screen is marked read when drawn, as before.
+  model.KeyHandler(UiKeyConfig::GetKey("toggle_read_receipts"));
+  assert(impl.m_ReadReceipts && UiConfig::GetBool("read_receipts"));
+  AddIncoming(model, "u2", 4000);
+  Draw(model);
+  assert(protocol.Count(MarkMessageReadRequestType) == before + 2);
+  assert(impl.GetModeTag().empty());
 }
 
 void TestHelpShowsFunctionKeys(UiModel& model)
@@ -370,6 +410,7 @@ int main()
     TestEscapeAndCancel(model);
     TestLineNavigation(model);
     TestModeIndicator(model);
+    TestReadReceiptsMode(model, *protocol);
     model.Cleanup();
   }
 

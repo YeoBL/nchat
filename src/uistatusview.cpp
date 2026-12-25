@@ -53,7 +53,7 @@ void UiStatusView::Draw()
     std::string chatStatus = m_Model->GetChatStatusLocked(currentChat.first, currentChat.second);
     const std::string modeTag = m_Model->GetModeTagLocked();
     wstatus = std::wstring(statusVPad, ' ') +
-      (modeTag.empty() ? std::wstring() : StrUtil::ToWString("[" + modeTag + "] ")) +
+      (modeTag.empty() ? std::wstring() : StrUtil::ToWString(modeTag + " ")) +
       StrUtil::TrimWString(StrUtil::ToWString(name), m_W / 2) +
       StrUtil::ToWString(profileDisplayName) +
       StrUtil::ToWString(chatStatus);

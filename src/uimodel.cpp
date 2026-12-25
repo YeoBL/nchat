@@ -113,6 +113,7 @@ void UiModel::Impl::Init()
 {
   m_View->Init();
   m_NextBadgeSyncMs = 0;
+  m_ReadReceipts = UiConfig::GetBool("read_receipts");
 }
 
 void UiModel::Impl::Cleanup()
@@ -958,17 +959,20 @@ void UiModel::Impl::MarkRead(const std::string& p_ProfileId, const std::string& 
   // background redraw is not an instruction to read the hidden conversation.
   if (m_ListDialogActive || m_MessageDialogActive || m_FileListDialogActive) return;
 
+  // Receipts off: nothing is marked read until the user asks for it.
+  if (!m_ReadReceipts && !m_ExplicitMarkRead) return;
+
   // Generally only mark read if message was unread, except if protocol needs to know every view
   const bool markReadEveryView = HasProtocolFeature(p_ProfileId, FeatureMarkReadEveryView);
   if (!markReadEveryView && !p_WasUnread) return;
 
   // mark_read_on_view must be enabled (default), or user has performed view end of history action; page down, end, etc
   static const bool markReadOnView = UiConfig::GetBool("mark_read_on_view");
-  if (!markReadOnView && !m_HistoryInteraction) return;
+  if (!markReadOnView && !m_HistoryInteraction && !m_ExplicitMarkRead) return;
 
   // Terminal must be active (default), unless mark_read_when_inactive is enabled
   static const bool markReadWhenInactive = UiConfig::GetBool("mark_read_when_inactive");
-  if (!(m_TerminalActive || markReadWhenInactive)) return;
+  if (!(m_TerminalActive || markReadWhenInactive || m_ExplicitMarkRead)) return;
 
   // Current chat must be set (default), unless mark_read_any_chat is enabled
   static const bool markReadAnyChat = UiConfig::GetBool("mark_read_any_chat");
@@ -3787,9 +3791,64 @@ void UiModel::Impl::SetSelectMessageActive(bool p_SelectMessageActive)
 
 std::string UiModel::Impl::GetModeTag()
 {
-  if (GetEditMessageActive()) return "EDIT";
-  if (GetSelectMessageActive()) return "SELECT";
-  return "";
+  std::string tag;
+  if (GetEditMessageActive()) tag = "[EDIT]";
+  else if (GetSelectMessageActive()) tag = "[SELECT]";
+
+  if (!m_ReadReceipts)
+  {
+    const std::string markRead = UiKeyConfig::GetKeyDisplay("mark_read");
+    const bool unread = HasUnreadIncoming(m_CurrentChat.first, m_CurrentChat.second);
+    if (!tag.empty()) tag += " ";
+    tag += (unread && !markRead.empty()) ? "[RECEIPTS OFF: " + markRead + " marks read]" : "[RECEIPTS OFF]";
+  }
+
+  return tag;
+}
+
+bool UiModel::Impl::HasUnreadIncoming(const std::string& p_ProfileId, const std::string& p_ChatId)
+{
+  for (const auto& message : m_Messages[p_ProfileId][p_ChatId])
+  {
+    if (!message.second.isOutgoing && !message.second.isRead) return true;
+  }
+
+  return false;
+}
+
+void UiModel::Impl::OnKeyToggleReadReceipts()
+{
+  AnyUserKeyInput();
+  m_ReadReceipts = !m_ReadReceipts;
+  UiConfig::SetBool("read_receipts", m_ReadReceipts);
+  // Turning receipts back on marks what is on screen, as it always did.
+  UpdateHistory();
+  UpdateStatus();
+  UpdateHelp();
+}
+
+void UiModel::Impl::OnKeyMarkRead()
+{
+  AnyUserKeyInput();
+  const std::string profileId = m_CurrentChat.first;
+  const std::string chatId = m_CurrentChat.second;
+  if (profileId.empty() || chatId.empty()) return;
+
+  std::vector<std::string> unreadIds;
+  for (const auto& message : m_Messages[profileId][chatId])
+  {
+    if (!message.second.isOutgoing && !message.second.isRead) unreadIds.push_back(message.first);
+  }
+
+  m_ExplicitMarkRead = true;
+  for (const auto& msgId : unreadIds)
+  {
+    MarkRead(profileId, chatId, msgId, true /*p_WasUnread*/);
+  }
+  m_ExplicitMarkRead = false;
+
+  UpdateHistory();
+  UpdateStatus();
 }
 
 std::string UiModel::Impl::GetModeContext()
@@ -5339,6 +5398,8 @@ void UiModel::KeyHandler(wint_t p_Key)
   static wint_t keyEditMsg = UiKeyConfig::GetKey("edit_msg");
   static wint_t keyCancel = UiKeyConfig::GetKey("cancel");
   static wint_t keyEscape = UiKeyConfig::GetKey("escape");
+  static wint_t keyToggleReadReceipts = UiKeyConfig::GetKey("toggle_read_receipts");
+  static wint_t keyMarkRead = UiKeyConfig::GetKey("mark_read");
 
   static wint_t keyOpen = UiKeyConfig::GetKey("open");
   static wint_t keyOpenLink = UiKeyConfig::GetKey("open_link");
@@ -5603,6 +5664,16 @@ void UiModel::KeyHandler(wint_t p_Key)
   {
     std::unique_lock<owned_mutex> lock(m_ModelMutex);
     GetImpl().OnKeyEscape();
+  }
+  else if (p_Key == keyToggleReadReceipts)
+  {
+    std::unique_lock<owned_mutex> lock(m_ModelMutex);
+    GetImpl().OnKeyToggleReadReceipts();
+  }
+  else if (p_Key == keyMarkRead)
+  {
+    std::unique_lock<owned_mutex> lock(m_ModelMutex);
+    GetImpl().OnKeyMarkRead();
   }
   else if (p_Key == keyDecreaseListWidth)
   {

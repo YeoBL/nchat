@@ -195,6 +195,9 @@ private:
     void OnKeyEscape();
     bool MoveEntryToLineEdge(bool p_Start);
     std::string GetModeTag();
+    void OnKeyToggleReadReceipts();
+    void OnKeyMarkRead();
+    bool HasUnreadIncoming(const std::string& p_ProfileId, const std::string& p_ChatId);
     std::string GetModeContext();
     void LeaveSelectMessage();
     bool PreEditMsg(std::string& p_ProfileId, std::string& p_ChatId, std::string& p_MsgId,
@@ -349,6 +352,10 @@ private:
 #endif
     bool m_DeferInitialChat = false;
     bool m_HistoryInteraction = false;
+    // Read-receipt mode: when false, viewing never marks anything read and
+    // only the explicit mark_read key sends receipts.
+    bool m_ReadReceipts = true;
+    bool m_ExplicitMarkRead = false;
 
     int m_HelpOffset = 0;
   };

@@ -238,6 +238,8 @@ void UiKeyConfig::Init(bool p_MapKeys)
     { "folders", "KEY_F4" },
     { "bookmarks", "KEY_F5" },
     { "bulk_select", "KEY_F6" },
+    { "toggle_read_receipts", "KEY_F7" },
+    { "mark_read", "KEY_F8" },
     { "transcribe", "\\33\\124" }, // alt/opt-shift-t
     { "spell", "\\33\\44" }, // alt/opt-$
     { "edit_reply_quote", "\\33\\121" }, // alt/opt-shift-q
