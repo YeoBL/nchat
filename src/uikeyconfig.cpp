@@ -208,6 +208,9 @@ void UiKeyConfig::Init(bool p_MapKeys)
     { "delete_line_after_cursor", "KEY_CTRLK" },
     { "delete_line_before_cursor", "KEY_CTRLU" },
     { "begin_line", "KEY_CTRLA" },
+    { "begin_line_alt", "KEY_CTRLB" }, // GNU Screen takes Ctrl-A
+    { "history_oldest", "\\33\\74" }, // alt/opt-<
+    { "history_newest", "\\33\\76" }, // alt/opt->
     { "end_line", "KEY_CTRLE" },
 #if defined(__APPLE__)
     { "backward_word", "\\33\\142" }, // opt-left

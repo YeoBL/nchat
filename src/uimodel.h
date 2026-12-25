@@ -193,6 +193,7 @@ private:
     void Paste();
     void OnKeyCancel();
     void OnKeyEscape();
+    bool MoveEntryToLineEdge(bool p_Start);
     void LeaveSelectMessage();
     bool PreEditMsg(std::string& p_ProfileId, std::string& p_ChatId, std::string& p_MsgId,
                     std::string& p_MsgDialogText);
@@ -469,6 +470,7 @@ private:
   void OnKeySaveAttachment();
   void OnKeyEditMsg();
   void OnKeyQuit();
+  void OnKeyHistoryOldest();
   void OnKeyExtCall();
   void OnKeyAutoCompose();
   void OnKeySelectMention();

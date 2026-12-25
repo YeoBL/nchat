@@ -231,6 +231,38 @@ void TestEscapeAndCancel(UiModel& model)
   model.KeyHandler(UiKeyConfig::GetKey("cancel"));
 }
 
+void TestLineNavigation(UiModel& model)
+{
+  auto& impl = model.GetImpl();
+  const std::string profile = model.GetCurrentChatLocked().first;
+  const std::string chat = model.GetCurrentChatLocked().second;
+  auto pos = [&]() { return impl.m_EntryPos[profile][chat]; };
+
+  Type(model, L"one\ntwo words");
+  assert(pos() == 13);
+  model.KeyHandler(UiKeyConfig::GetKey("begin_line_alt")); // ^B, which Screen leaves alone
+  assert(pos() == 4);
+  model.KeyHandler(UiKeyConfig::GetKey("end_line"));
+  assert(pos() == 13);
+  model.KeyHandler(UiKeyConfig::GetKey("home")); // first press: start of line
+  assert(pos() == 4);
+  assert(!impl.GetSelectMessageActive());
+  model.KeyHandler(UiKeyConfig::GetKey("end")); // first press: end of line
+  assert(pos() == 13);
+  model.KeyHandler(UiKeyConfig::GetKey("end")); // already there: newest message, draft kept
+  assert(pos() == 13 && Entry(model) == L"one\ntwo words");
+
+  // Option-< and Option-> always move through history, never the cursor.
+  impl.SetSelectMessageActive(true);
+  model.KeyHandler(UiKeyConfig::GetKey("history_newest"));
+  assert(!impl.GetSelectMessageActive());
+  assert(pos() == 13);
+
+  model.KeyHandler(UiKeyConfig::GetKey("cancel"));
+  model.KeyHandler(UiKeyConfig::GetKey("cancel"));
+  model.KeyHandler(UiKeyConfig::GetKey("cancel"));
+}
+
 void TestHelpShowsFunctionKeys(UiModel& model)
 {
   Draw(model);
@@ -314,6 +346,7 @@ int main()
     TestUnboundKeysAreIgnored(model);
     TestHelpShowsFunctionKeys(model);
     TestEscapeAndCancel(model);
+    TestLineNavigation(model);
     model.Cleanup();
   }
 

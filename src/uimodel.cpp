@@ -316,6 +316,7 @@ void UiModel::Impl::EntryKeyHandler(wint_t p_Key)
   static wint_t keyDeleteLineAfterCursor = UiKeyConfig::GetKey("delete_line_after_cursor");
   static wint_t keyDeleteLineBeforeCursor = UiKeyConfig::GetKey("delete_line_before_cursor");
   static wint_t keyBeginLine = UiKeyConfig::GetKey("begin_line");
+  static wint_t keyBeginLineAlt = UiKeyConfig::GetKey("begin_line_alt");
   static wint_t keyEndLine = UiKeyConfig::GetKey("end_line");
   static wint_t keyBackwardWord = UiKeyConfig::GetKey("backward_word");
   static wint_t keyForwardWord = UiKeyConfig::GetKey("forward_word");
@@ -482,7 +483,7 @@ void UiModel::Impl::EntryKeyHandler(wint_t p_Key)
     StrUtil::DeleteToPrevMatch(entryStr, entryPos, -1, L"\n");
     SetTyping(profileId, chatId, true);
   }
-  else if (p_Key == keyBeginLine)
+  else if ((p_Key == keyBeginLine) || (p_Key == keyBeginLineAlt))
   {
     StrUtil::JumpToPrevMatch(entryStr, entryPos, -1, L"\n");
   }
@@ -783,6 +784,35 @@ void UiModel::Impl::OnKeyNextPage()
   }
 
   SetSelectMessageActive(false);
+}
+
+bool UiModel::Impl::MoveEntryToLineEdge(bool p_Start)
+{
+  // Home/End edit the draft first: the first press moves to the start or end
+  // of the current line, and only a press already at that edge scrolls history.
+  if (GetSelectMessageActive() && !GetEditMessageActive()) return false;
+
+  std::string profileId = m_CurrentChat.first;
+  std::string chatId = m_CurrentChat.second;
+  int& entryPos = m_EntryPos[profileId][chatId];
+  std::wstring& entryStr = m_EntryStr[profileId][chatId];
+
+  int target = entryPos;
+  if (p_Start)
+  {
+    StrUtil::JumpToPrevMatch(entryStr, target, -1, L"\n");
+  }
+  else
+  {
+    StrUtil::JumpToNextMatch(entryStr, target, 0, L"\n");
+  }
+
+  if (target == entryPos) return false;
+
+  AnyUserKeyInput();
+  entryPos = target;
+  UpdateEntry();
+  return true;
 }
 
 bool UiModel::Impl::OnKeyHomeFetchCache()
@@ -5243,6 +5273,8 @@ void UiModel::KeyHandler(wint_t p_Key)
   static wint_t keyNextPage = UiKeyConfig::GetKey("next_page");
   static wint_t keyEnd = UiKeyConfig::GetKey("end");
   static wint_t keyHome = UiKeyConfig::GetKey("home");
+  static wint_t keyHistoryOldest = UiKeyConfig::GetKey("history_oldest");
+  static wint_t keyHistoryNewest = UiKeyConfig::GetKey("history_newest");
 
   static wint_t keySendMsg = UiKeyConfig::GetKey("send_msg");
   static wint_t keyNextChat = UiKeyConfig::GetKey("next_chat");
@@ -5373,23 +5405,30 @@ void UiModel::KeyHandler(wint_t p_Key)
   }
   else if (p_Key == keyHome)
   {
-    bool performedFetchAllCache = false;
+    bool movedInEntry = false;
     {
       std::unique_lock<owned_mutex> lock(m_ModelMutex);
-      performedFetchAllCache = GetImpl().OnKeyHomeFetchCache();
+      movedInEntry = GetImpl().MoveEntryToLineEdge(true);
     }
 
-    if (performedFetchAllCache)
+    if (!movedInEntry)
     {
-      TimeUtil::Sleep(0.2); // @todo: wait for request completion, with timeout
-    }
-
-    {
-      std::unique_lock<owned_mutex> lock(m_ModelMutex);
-      GetImpl().OnKeyHomeFetchNext();
+      OnKeyHistoryOldest();
     }
   }
+  else if (p_Key == keyHistoryOldest)
+  {
+    OnKeyHistoryOldest();
+  }
   else if (p_Key == keyEnd)
+  {
+    std::unique_lock<owned_mutex> lock(m_ModelMutex);
+    if (!GetImpl().MoveEntryToLineEdge(false))
+    {
+      GetImpl().OnKeyEnd();
+    }
+  }
+  else if (p_Key == keyHistoryNewest)
   {
     std::unique_lock<owned_mutex> lock(m_ModelMutex);
     GetImpl().OnKeyEnd();
@@ -5579,6 +5618,25 @@ void UiModel::KeyHandler(wint_t p_Key)
   {
     std::unique_lock<owned_mutex> lock(m_ModelMutex);
     GetImpl().EntryKeyHandler(p_Key);
+  }
+}
+
+void UiModel::OnKeyHistoryOldest()
+{
+  bool performedFetchAllCache = false;
+  {
+    std::unique_lock<owned_mutex> lock(m_ModelMutex);
+    performedFetchAllCache = GetImpl().OnKeyHomeFetchCache();
+  }
+
+  if (performedFetchAllCache)
+  {
+    TimeUtil::Sleep(0.2); // @todo: wait for request completion, with timeout
+  }
+
+  {
+    std::unique_lock<owned_mutex> lock(m_ModelMutex);
+    GetImpl().OnKeyHomeFetchNext();
   }
 }
 
