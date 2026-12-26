@@ -326,7 +326,7 @@ def layout(messages, sizes, columns, rows, ratio):
             add_text(out, header, width, i, 'header', 'header', styles=styles)
             if message.get('quote'):
                 sources['quote'] = clean(message['quote']).rstrip()
-                add_text(out, sources['quote'], width, i, 'quote', 'dim', prefix='  > ')
+                add_text(out, sources['quote'], width, i, 'quote', 'quote', prefix='  > ')
         else:
             message['_header'] = len(out)  # legacy transcript: the header is in the text
         hidden = message_is_view_once(message)
@@ -1161,6 +1161,7 @@ def reading_self_test():
     assert row_runs(header, header.text) == [('09:06', frozenset({'dim'})), ('  ', frozenset()),
                                              ('Sender Two', frozenset({'bold'})), (' (edited)', frozenset({'dim'}))]
     assert row_runs(lines[0], lines[0].text) == [(lines[0].text, frozenset({'dim'}))]
+    assert lines[5].kind == 'quote' and row_runs(lines[5], lines[5].text) == [(lines[5].text, frozenset({'dim'}))]
     assert chat[1]['_header'] == 4 and chat[2]['_start'] == 9
     assert position_text(lines, 0, 13, 3) == ('Messages 1–3 of 3', '1–3/3')
     assert position_text(lines, 4, 4, 3) == ('Message 2 of 3', '2/3')
