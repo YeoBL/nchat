@@ -7,11 +7,11 @@
 # Current-status browser with private display links and explicit legacy commands.
 # Parses the local JSONL files written by the presence poller under
 # <config>/nchat/presence/ and never contacts any service.
-# Press Enter on a contact to browse their full presence history.
+# Press Enter on a contact to browse their full presence history; F1 for help.
 #
 # Usage:
 #   nchat-presence [current] [PATTERN] [--plain] [--dir DIR] [--profile NAME]
-#   nchat-presence list [PATTERN] [--dir DIR] [--profile NAME]
+#   nchat-presence list [PATTERN] [--dir DIR] [--profile NAME] [--since WHEN] [--until WHEN]
 #   nchat-presence show PATTERN [--dir DIR] [--profile NAME] [-n N | --all]
 #         [--no-heartbeats] [--since WHEN] [--until WHEN] [--online-only]
 #   nchat-presence summary [PATTERN] [--dir DIR] [--profile NAME]
@@ -1984,16 +1984,42 @@ def self_test():
     return 0
 
 
+COMMANDS = ("current", "list", "show", "summary")
+
+USAGE = """%(prog)s [current] [PATTERN] [--plain] [--no-names] [--dir DIR] [--appdir DIR] [--profile NAME]
+       %(prog)s list [PATTERN] [--since WHEN] [--until WHEN] [--dir DIR] [--profile NAME]
+       %(prog)s show PATTERN [-n N | --all] [--no-heartbeats] [--online-only] [--since WHEN] [--until WHEN]
+       %(prog)s summary [PATTERN] [--since WHEN] [--until WHEN] [--dir DIR] [--profile NAME]"""
+
+EPILOG = """status screen keys:
+  arrows or j/k move · PgUp/PgDn page · g/G first/last · / or Ctrl+F find
+  Tab service filter (All, Telegram, WhatsApp) · Esc clear search
+  Enter history · m link a person across services · u unlink · r refresh
+  F1 or ? help (explains every status label) · q quit (Back in history)
+
+statuses are the latest reports nchat recorded, not live presence; a report
+is fresh for 5 minutes.
+
+examples:
+  nchat-presence                        open the status screen
+  nchat-presence current <name>         open it filtered to a name or number
+  nchat-presence <name> --plain         print the filtered table instead
+  nchat-presence show '<name>' --since 'YYYY-MM-DD HH:MM' --no-heartbeats -n 30"""
+
+
 def main():
     parser = argparse.ArgumentParser(
-        prog=PROGRAM,
+        prog=PROGRAM, usage=USAGE, epilog=EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
         description="Browse one row per person with Telegram and WhatsApp columns. "
-                    "Status and history update automatically. Use arrows, Tab, / search, r refresh and q quit. "
+                    "Status and history update automatically. "
                     "Read the local nchat presence history under "
                     "~/.config/nchat/presence/. Patterns match user ids/numbers "
-                    "and, when the local cache is readable, display names.")
-    parser.add_argument("command", nargs="?", choices=["current", "list", "show", "summary"],
-                        help="current status screen (default) / legacy list / history / summary")
+                    "and, when the local cache is readable, display names. "
+                    "A bare PATTERN means current PATTERN.")
+    parser.add_argument("command", nargs="?", metavar="COMMAND",
+                        help="current status screen (default) / legacy list / history / summary; "
+                             "anything else is a current PATTERN")
     parser.add_argument("pattern", nargs="?", default="",
                         help="user id, number or display name to filter; required for show")
     parser.add_argument("--dir", default=default_dir(), help="presence directory (default %(default)s)")
@@ -2017,6 +2043,11 @@ def main():
     parser.add_argument("--self-test", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
 
+    if args.command is not None and args.command not in COMMANDS:
+        if args.pattern:
+            parser.error("unknown command %r. To find a person, quote the whole name: "
+                         "%s current '%s %s'" % (args.command, PROGRAM, args.command, args.pattern))
+        args.command, args.pattern = "current", args.command
     if args.n <= 0:
         parser.error("-n must be a positive number of records")
     if args.all:

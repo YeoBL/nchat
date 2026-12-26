@@ -215,6 +215,35 @@ def help_checks(args, people, person):
     check(labels == ['ALL PEOPLE', 'WITH TELEGRAM', 'WITH WHATSAPP', 'ALL PEOPLE'], 'Tab order: %r' % labels)
 
 
+def cli_checks(args):
+    """CLI help, the bare-pattern shortcut and the legacy commands' format."""
+    def run(*argv):
+        return subprocess.run([sys.executable, str(SCRIPT), *argv, '--dir', args.dir, '--appdir', args.appdir],
+                              capture_output=True, text=True, timeout=10)
+    help_text = run('--help').stdout
+    check(help_text.startswith('usage: nchat-presence [current] [PATTERN]'), 'Usage line is wrong')
+    for needed in ('Enter history', 'm link', 'u unlink', 'F1 or ? help', 'nchat-presence current <name>',
+                   "show '<name>' --since 'YYYY-MM-DD HH:MM' --no-heartbeats -n 30"):
+        check(needed in help_text, '--help does not mention %r' % needed)
+    bare, explicit = run('alex'), run('current', 'alex')
+    check(bare.returncode == 0 and bare.stdout == explicit.stdout and 'Alex' in bare.stdout,
+          'A bare pattern does not behave like current PATTERN')
+    two = run('alex', 'smith')
+    check(two.returncode == 2 and "current 'alex smith'" in two.stderr, 'Two bare words lack a helpful error')
+    # The assistant skill parses these; their format must not change.
+    shown = run('show', 'jamie', '--since', '2000-01-01 00:00', '--no-heartbeats', '-n', '30')
+    check(shown.returncode == 0 and shown.stdout and all(
+        re.match(r'^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d [+-]\d{4}  (hb |   ) Jamie <100> (online|offline|seen)', line)
+        for line in shown.stdout.splitlines()), 'Legacy show output changed: %r' % shown.stdout)
+    listed = run('list')
+    check(listed.returncode == 0 and re.search(r'Telegram_fixture +Jamie <100> +\d{4}-.*samples, \d+ online, \d+ heartbeats\)',
+                                               listed.stdout), 'Legacy list output changed')
+    summary = run('summary', 'jamie')
+    check(summary.returncode == 0 and 'Telegram_fixture / Jamie <100>' in summary.stdout
+          and '  last state   : ' in summary.stdout, 'Legacy summary output changed')
+    check(run('show').returncode == 1, 'show without a pattern no longer fails')
+
+
 def terminal_check(args, width, interrupt=False, linking=False, history_query='jamie'):
     child, master = pty.fork()
     if child == 0:
@@ -770,6 +799,7 @@ with tempfile.TemporaryDirectory(prefix='nchat-current-ui-') as temporary:
                             capture_output=True, text=True, timeout=3)
     check(result.returncode == 0 and 'TELEGRAM' in result.stdout and '\x1b' not in result.stdout,
           'Piped default output needs a terminal or includes ANSI controls')
+    cli_checks(args)
     # A larger cache still keeps only one state per contact while ignoring re-affirmations.
     path = directory / ('history.' + 'Telegram_fixture'.encode().hex() + '.jsonl')
     with path.open('a') as stream:
