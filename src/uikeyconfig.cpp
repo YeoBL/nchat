@@ -212,6 +212,7 @@ void UiKeyConfig::Init(bool p_MapKeys)
     { "begin_line_alt", "KEY_CTRLB" }, // GNU Screen takes Ctrl-A
     { "history_oldest", "\\33\\74" }, // alt/opt-<
     { "history_newest", "\\33\\76" }, // alt/opt->
+    { "history_newest_alt", "KEY_F9" }, // no Option needed
     { "end_line", "KEY_CTRLE" },
 #if defined(__APPLE__)
     { "backward_word", "\\33\\142" }, // opt-left

@@ -187,7 +187,7 @@ void TestTextKeys()
 
 void TestUnboundKeysAreIgnored(UiModel& model)
 {
-  model.KeyHandler(UiKeyConfig::GetOffsettedKeyCode(KEY_F(9), true));
+  model.KeyHandler(UiKeyConfig::GetOffsettedKeyCode(KEY_F(10), true));
   model.KeyHandler(UiKeyConfig::GetOffsettedKeyCode(KEY_IC, true));
   assert(Entry(model).empty());
   Type(model, L"hi");
@@ -249,23 +249,37 @@ void TestLineNavigation(UiModel& model)
   assert(pos() == 4);
   model.KeyHandler(UiKeyConfig::GetKey("end_line"));
   assert(pos() == 13);
-  model.KeyHandler(UiKeyConfig::GetKey("home")); // first press: start of line
+  model.KeyHandler(UiKeyConfig::GetKey("home")); // start of line
   assert(pos() == 4);
   assert(!impl.GetSelectMessageActive());
-  model.KeyHandler(UiKeyConfig::GetKey("end")); // first press: end of line
+  model.KeyHandler(UiKeyConfig::GetKey("home")); // already there: nothing else happens
+  assert(pos() == 4);
+  model.KeyHandler(UiKeyConfig::GetKey("end")); // end of line
   assert(pos() == 13);
-  model.KeyHandler(UiKeyConfig::GetKey("end")); // already there: newest message, draft kept
+  model.KeyHandler(UiKeyConfig::GetKey("end")); // already there: draft and history untouched
   assert(pos() == 13 && Entry(model) == L"one\ntwo words");
 
-  // Option-< and Option-> always move through history, never the cursor.
+  // Option-<, Option-> and F9 move through history, never the cursor.
   impl.SetSelectMessageActive(true);
   model.KeyHandler(UiKeyConfig::GetKey("history_newest"));
   assert(!impl.GetSelectMessageActive());
   assert(pos() == 13);
+  impl.SetSelectMessageActive(true);
+  assert(UiKeyConfig::GetKeyDisplay("history_newest_alt") == "F9");
+  model.KeyHandler(UiKeyConfig::GetKey("history_newest_alt"));
+  assert(!impl.GetSelectMessageActive());
+  assert(pos() == 13);
 
   model.KeyHandler(UiKeyConfig::GetKey("cancel"));
   model.KeyHandler(UiKeyConfig::GetKey("cancel"));
   model.KeyHandler(UiKeyConfig::GetKey("cancel"));
+
+  // With an empty draft, Home/End do nothing at all: no full-history load.
+  assert(Entry(model).empty());
+  model.KeyHandler(UiKeyConfig::GetKey("home"));
+  model.KeyHandler(UiKeyConfig::GetKey("end"));
+  assert(!impl.m_HomeFetchAll && !impl.GetSelectMessageActive());
+  assert(impl.m_MessageOffset[profile][chat] == 0);
 }
 
 void TestModeIndicator(UiModel& model)
@@ -483,6 +497,9 @@ void TestHelpShowsFunctionKeys(UiModel& model)
   assert(pages.find("F3 Search all") != std::string::npos);
   assert(pages.find("F7 Receipts on/off") != std::string::npos);
   assert(pages.find("^X Send") != std::string::npos);
+  assert(pages.find("^B Line start") != std::string::npos);
+  assert(pages.find("^E Line end") != std::string::npos);
+  assert(pages.find("F9 Newest") != std::string::npos);
   assert(pages.find("JumpUnrd") == std::string::npos); // no cryptic labels left
 
   // At 160 columns the default hints fit on one line, so there are no pages.

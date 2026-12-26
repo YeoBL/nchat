@@ -792,10 +792,8 @@ void UiModel::Impl::OnKeyNextPage()
 
 bool UiModel::Impl::MoveEntryToLineEdge(bool p_Start)
 {
-  // Home/End edit the draft first: the first press moves to the start or end
-  // of the current line, and only a press already at that edge scrolls history.
-  if (GetSelectMessageActive() && !GetEditMessageActive()) return false;
-
+  // Moves to the start or end of the current line of the draft. Returns false
+  // when the cursor is already there; nothing else happens then.
   std::string profileId = m_CurrentChat.first;
   std::string chatId = m_CurrentChat.second;
   int& entryPos = m_EntryPos[profileId][chatId];
@@ -5393,6 +5391,7 @@ void UiModel::KeyHandler(wint_t p_Key)
   static wint_t keyHome = UiKeyConfig::GetKey("home");
   static wint_t keyHistoryOldest = UiKeyConfig::GetKey("history_oldest");
   static wint_t keyHistoryNewest = UiKeyConfig::GetKey("history_newest");
+  static wint_t keyHistoryNewestAlt = UiKeyConfig::GetKey("history_newest_alt");
 
   static wint_t keySendMsg = UiKeyConfig::GetKey("send_msg");
   static wint_t keyNextChat = UiKeyConfig::GetKey("next_chat");
@@ -5524,32 +5523,18 @@ void UiModel::KeyHandler(wint_t p_Key)
     std::unique_lock<owned_mutex> lock(m_ModelMutex);
     GetImpl().OnKeyNextPage();
   }
-  else if (p_Key == keyHome)
+  else if ((p_Key == keyHome) || (p_Key == keyEnd))
   {
-    bool movedInEntry = false;
-    {
-      std::unique_lock<owned_mutex> lock(m_ModelMutex);
-      movedInEntry = GetImpl().MoveEntryToLineEdge(true);
-    }
-
-    if (!movedInEntry)
-    {
-      OnKeyHistoryOldest();
-    }
+    // Home/End (Fn-Left/Right on a MacBook) only ever move within the message
+    // being typed. History jumps have their own keys: F9, Option-< and Option->.
+    std::unique_lock<owned_mutex> lock(m_ModelMutex);
+    GetImpl().MoveEntryToLineEdge(p_Key == keyHome);
   }
   else if (p_Key == keyHistoryOldest)
   {
     OnKeyHistoryOldest();
   }
-  else if (p_Key == keyEnd)
-  {
-    std::unique_lock<owned_mutex> lock(m_ModelMutex);
-    if (!GetImpl().MoveEntryToLineEdge(false))
-    {
-      GetImpl().OnKeyEnd();
-    }
-  }
-  else if (p_Key == keyHistoryNewest)
+  else if ((p_Key == keyHistoryNewest) || (p_Key == keyHistoryNewestAlt))
   {
     std::unique_lock<owned_mutex> lock(m_ModelMutex);
     GetImpl().OnKeyEnd();
