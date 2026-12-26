@@ -385,9 +385,24 @@ final class Reader {
         }
     }
 
-    func clear(_ chat: UnreadChat) throws {
+    // Returns exactly the entries this dismissal added, for Undo.
+    @discardableResult
+    func clear(_ chat: UnreadChat) throws -> Set<String> {
         var next = dismissed
-        next[chat.cachePath, default: []].formUnion(chat.messageIDs.map { chat.id + "\n" + $0 })
+        let added = Set(chat.messageIDs.map { chat.id + "\n" + $0 }).subtracting(next[chat.cachePath] ?? [])
+        next[chat.cachePath, default: []].formUnion(added)
+        try save(next)
+        return added
+    }
+
+    func restore(cachePath: String, entries: Set<String>) throws {
+        var next = dismissed
+        next[cachePath]?.subtract(entries)
+        if next[cachePath]?.isEmpty == true { next.removeValue(forKey: cachePath) }
+        try save(next)
+    }
+
+    private func save(_ next: [String: Set<String>]) throws {
         try JSONEncoder().encode(next).write(to: dismissalURL, options: .atomic)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: dismissalURL.path)
         dismissed = next
@@ -537,6 +552,19 @@ final class ChatActionButton: NSButton {
 
 // Inline read-receipt confirmation. Cancel is the default (Return) button,
 // but never steals Return from the message box while someone is typing.
+struct DismissedChat {
+    let id = UUID()
+    let chat: UnreadChat
+    var entries: Set<String>
+    var expires: Date
+    var restoring = false
+    var error: String? = nil
+}
+
+final class UndoButton: NSButton {
+    var dismissal: UUID?
+}
+
 final class ConfirmButton: NSButton {
     var chat: UnreadChat?
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
@@ -700,6 +728,11 @@ final class UnreadPopoverController: NSViewController, NSTextViewDelegate {
     var readStatuses: [String: String] = [:]
     var readAccepted: Set<String> = []
     var readAfterSend: Set<String> = []
+    var dismissAfterSend: Set<String> = []
+    // Recent dismissals outlive the popover closing, but only for the Undo window.
+    var dismissals: [DismissedChat] = []
+    var undoWindow: TimeInterval = 10
+    var onUndoDismiss: ((DismissedChat) -> Void)?
     private var focusConfirmKey: String?
     var onResize: ((NSSize) -> Void)?
     var onOpenImage: (URL) -> Void = openFullImageInPreview
@@ -1050,6 +1083,9 @@ final class UnreadPopoverController: NSViewController, NSTextViewDelegate {
             y += label(state.error == nil ? "You're all caught up" : "Couldn't load messages", x: 20, y: y + 16, width: width - 40, size: 14, bold: true) + 28
             y += label(state.error == nil ? "New messages will appear here." : "Retrying the local cache…", x: 20, y: y, width: width - 40, size: 12, secondary: true) + 20
         }
+        for dismissal in dismissals where dismissal.expires > Date() {
+            y = drawDismissal(dismissal, y: y)
+        }
         for chat in state.chats {
             let button = ChatButton(frame: NSRect(x: 8, y: y, width: width - 16, height: 62))
             button.title = ""
@@ -1207,6 +1243,69 @@ final class UnreadPopoverController: NSViewController, NSTextViewDelegate {
         scroll.contentView.scroll(to: NSPoint(x: 0, y: min(offset, max(0, y - scroll.contentView.bounds.height))))
         scroll.reflectScrolledClipView(scroll.contentView)
         updateComposer()
+    }
+
+    func drawDismissal(_ dismissal: DismissedChat, y start: CGFloat) -> CGFloat {
+        let top = start + 4
+        let text = dismissal.error ?? "Dismissed \(clean(dismissal.chat.name))"
+        let height = max(34, label(text, x: 22, y: top + 9, width: width - 128, size: 12, secondary: true, lines: 2) + 16)
+        let undo = UndoButton(title: dismissal.restoring ? "Undoing…" : "Undo", target: self, action: #selector(undoDismiss(_:)))
+        undo.dismissal = dismissal.id
+        undo.bezelStyle = .rounded
+        undo.font = .systemFont(ofSize: 12)
+        undo.frame = NSRect(x: width - 98, y: top + (height - 26) / 2, width: 78, height: 26)
+        undo.isEnabled = !dismissal.restoring
+        undo.toolTip = "Show these notifications in the widget again"
+        undo.setAccessibilityLabel("Undo dismissing \(clean(dismissal.chat.name))")
+        document.addSubview(undo)
+        let card = MessageCard(frame: NSRect(x: 8, y: top, width: width - 16, height: height))
+        document.addSubview(card, positioned: .below, relativeTo: nil)
+        return top + height + 6
+    }
+
+    func didDismiss(_ chat: UnreadChat, entries: Set<String>, now: Date = Date()) {
+        dismissAfterSend.remove(chat.key)
+        actionErrors[chat.key] = nil
+        guard !entries.isEmpty else { rebuild(); return }
+        // A repeat dismissal of the same chat extends one row; Undo restores both sets.
+        let earlier = dismissals.filter { $0.chat.key == chat.key }.reduce(Set<String>()) { $0.union($1.entries) }
+        dismissals.removeAll { $0.chat.key == chat.key }
+        dismissals.insert(DismissedChat(chat: chat, entries: entries.union(earlier), expires: now.addingTimeInterval(undoWindow)), at: 0)
+        rebuild()
+        DispatchQueue.main.asyncAfter(deadline: .now() + undoWindow + 0.1) { [weak self] in self?.pruneDismissals() }
+    }
+
+    func dismissFailed(_ chat: UnreadChat, error: String) {
+        actionErrors[chat.key] = error
+        if dismissAfterSend.remove(chat.key) != nil {
+            sendStatuses[chat.key] = "Submitted to \(chat.service). Not dismissed: \(error)"
+            updateComposer()
+        }
+        rebuild()
+    }
+
+    func pruneDismissals(now: Date = Date()) {
+        let before = dismissals.count
+        dismissals.removeAll { $0.expires <= now && !$0.restoring }
+        if dismissals.count != before { rebuild() }
+    }
+
+    @objc func undoDismiss(_ sender: UndoButton) {
+        guard let index = dismissals.firstIndex(where: { $0.id == sender.dismissal }),
+              !dismissals[index].restoring, dismissals[index].expires > Date() else { return }
+        dismissals[index].restoring = true
+        dismissals[index].error = nil
+        rebuild()
+        onUndoDismiss?(dismissals[index])
+    }
+
+    func completeUndo(_ id: UUID, error: String?) {
+        guard let index = dismissals.firstIndex(where: { $0.id == id }) else { return }
+        if let error = error {
+            dismissals[index].restoring = false
+            dismissals[index].error = error
+        } else { dismissals.remove(at: index) }
+        rebuild()
     }
 
     func readStatus(_ chat: UnreadChat) -> String? {
@@ -1452,6 +1551,7 @@ final class UnreadPopoverController: NSViewController, NSTextViewDelegate {
             case .dismiss(let target)?:
                 // Local only: the same receipt-free dismissal as the Dismiss button.
                 sendStatuses[chat.key] = "Submitted to \(chat.service). Dismissed from the widget."
+                dismissAfterSend.insert(chat.key)
                 dismissTarget = target
             case .note(let note)?:
                 sendStatuses[chat.key] = "Submitted to \(chat.service). \(note)"
@@ -1560,6 +1660,23 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         content.onVotePoll = { [weak self] chat, id, choices in self?.votePoll(chat, messageID: id, choices: choices) }
         content.onClear = { [weak self] chat in self?.chatAction(chat, markRead: false) }
         content.onMarkRead = { [weak self] chat in self?.chatAction(chat, markRead: true) }
+        content.onUndoDismiss = { [weak self] dismissal in self?.undoDismiss(dismissal) }
+    }
+
+    func undoDismiss(_ dismissal: DismissedChat) {
+        cacheQueue.async { [weak self] in
+            guard let self = self else { return }
+            do {
+                try self.reader.restore(cachePath: dismissal.chat.cachePath, entries: dismissal.entries)
+                let state = self.reader.snapshot()
+                DispatchQueue.main.async {
+                    self.content.completeUndo(dismissal.id, error: nil)
+                    self.render(state)
+                }
+            } catch {
+                DispatchQueue.main.async { self.content.completeUndo(dismissal.id, error: "Couldn't undo. Please retry.") }
+            }
+        }
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -1615,11 +1732,12 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         let signature = state.title + lines.joined(separator: "\n") + state.chats.map { "\($0.cachePath):\($0.id):\($0.latest):\($0.revision)" }.joined(separator: "\n")
         if signature == previous { return }
         previous = signature
-        item.button?.title = state.syncOffline ? "–" : (state.error == nil ? "\(state.total)" : "?")
-        item.button?.image = unreadStatusImage(state)
-        item.button?.imagePosition = .imageLeading
-        item.button?.toolTip = lines.joined(separator: "\n")
-        item.button?.setAccessibilityLabel(state.title + ". " + lines.joined(separator: ". "))
+        // The status item is absent only in self-tests that drive the real pipeline.
+        item?.button?.title = state.syncOffline ? "–" : (state.error == nil ? "\(state.total)" : "?")
+        item?.button?.image = unreadStatusImage(state)
+        item?.button?.imagePosition = .imageLeading
+        item?.button?.toolTip = lines.joined(separator: "\n")
+        item?.button?.setAccessibilityLabel(state.title + ". " + lines.joined(separator: ". "))
         let oldChats = content.state.chats
         content.state = state
         let keys = Set(state.chats.map { $0.key })
@@ -1639,7 +1757,7 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: diagnosticPath)
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-            guard let self = self else { return }
+            guard let self = self, self.item != nil else { return }
             let placement: [String: Any] = ["visible": self.item.isVisible,
                 "window": self.item.button?.window.map { NSStringFromRect($0.frame) } ?? "none",
                 "screens": NSScreen.screens.map { NSStringFromRect($0.frame) },
@@ -1749,14 +1867,14 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         cacheQueue.async { [weak self] in
             guard let self = self else { return }
             do {
-                try self.reader.clear(chat)
+                let added = try self.reader.clear(chat)
                 let state = self.reader.snapshot()
-                DispatchQueue.main.async { self.render(state) }
-            } catch {
                 DispatchQueue.main.async {
-                    self.content.actionErrors[chat.key] = "Couldn't save the dismissal. Please retry."
-                    self.content.rebuild()
+                    self.content.didDismiss(chat, entries: added)
+                    self.render(state)
                 }
+            } catch {
+                DispatchQueue.main.async { self.content.dismissFailed(chat, error: "Couldn't save the dismissal. Please retry.") }
             }
         }
     }
@@ -2223,6 +2341,78 @@ func selfTest() throws {
     sql("DELETE FROM messages WHERE id='same-time-new';")
     try FileManager.default.removeItem(at: root.appendingPathComponent("widget-dismissed.json"))
     print("PASS: Clear persists exact displayed IDs, keeps new arrivals (including equal timestamps), and never changes cache/read flags")
+    do {
+        let history = root.appendingPathComponent("history").path
+        let undoReader = Reader(root: history, checkBackend: false)
+        let listed = undoReader.snapshot().chats
+        let one = listed.first { $0.id == "one" }!, two = listed.first { $0.id == "two" }!
+        let cacheBytes = try Data(contentsOf: URL(fileURLWithPath: path))
+        let addedTwo = try undoReader.clear(two)
+        let addedOne = try undoReader.clear(one)
+        assert(addedOne == Set(one.messageIDs.map { "one\n" + $0 }) && addedTwo == Set(two.messageIDs.map { "two\n" + $0 }))
+        try expect(undoReader.clear(one).isEmpty) // Already dismissed: nothing new to undo.
+        try undoReader.restore(cachePath: one.cachePath, entries: addedOne)
+        assert(undoReader.snapshot().chats.map(\.id) == ["one"]) // Only that dismissal is undone.
+        assert(Reader(root: history, checkBackend: false).snapshot().chats.map(\.id) == ["one"]) // Persisted.
+        try undoReader.restore(cachePath: two.cachePath, entries: addedTwo)
+        assert(undoReader.snapshot().chats.map(\.key) == listed.map(\.key))
+        try expect(Data(contentsOf: URL(fileURLWithPath: path)) == cacheBytes)
+        try FileManager.default.removeItem(at: root.appendingPathComponent("widget-dismissed.json"))
+    }
+    print("PASS: Dismiss returns exactly the IDs it added; restore removes only those, persists, and never touches the cache")
+    do {
+        // Real Dismiss button → MenuBar → Reader → Undo row → Undo → Reader, on the synthetic cache.
+        let pipeline = MenuBar(root: root.appendingPathComponent("history").path, diagnosticPath: root.appendingPathComponent("undo-state").path)
+        let ui = pipeline.content
+        _ = ui.view
+        ui.state = pipeline.reader.snapshot()
+        let target = ui.state.chats.first { $0.id == "one" }!
+        ui.rebuild()
+        func waitUntil(_ ready: () -> Bool) {
+            let deadline = Date().addingTimeInterval(3)
+            while !ready() && Date() < deadline { RunLoop.current.run(until: Date().addingTimeInterval(0.01)) }
+            precondition(ready(), "Dismiss pipeline did not finish")
+        }
+        ui.document.subviews.compactMap { $0 as? ChatActionButton }.first { $0.title == "Dismiss" && $0.chat?.key == target.key }!.performClick(nil)
+        waitUntil { !ui.dismissals.isEmpty }
+        assert(ui.dismissals.count == 1 && ui.dismissals[0].entries == Set(target.messageIDs.map { "one\n" + $0 }))
+        assert(!pipeline.reader.snapshot().chats.contains { $0.key == target.key })
+        func labels() -> [String] { ui.document.subviews.compactMap { ($0 as? NSTextField)?.stringValue } }
+        ui.rebuild()
+        assert(labels().contains("Dismissed Friends 🐢"))
+        // Closing and reopening the popover keeps the Undo row within its window.
+        pipeline.popoverDidClose(Notification(name: NSPopover.didCloseNotification, object: pipeline.popover))
+        ui.rebuild()
+        let undo = ui.document.subviews.compactMap { $0 as? UndoButton }.first!
+        assert(undo.title == "Undo" && undo.isEnabled && undo.frame.maxX <= 454)
+        undo.performClick(nil)
+        ui.undoDismiss(undo) // Busy: no second restore.
+        waitUntil { ui.dismissals.isEmpty }
+        assert(pipeline.reader.snapshot().chats.contains { $0.key == target.key })
+        // Expiry: rows vanish after the window, and late clicks restore nothing.
+        var restores = 0
+        ui.onUndoDismiss = { _ in restores += 1 }
+        ui.didDismiss(target, entries: ["one\nx"], now: Date().addingTimeInterval(-11))
+        ui.rebuild()
+        assert(ui.document.subviews.compactMap { $0 as? UndoButton }.isEmpty)
+        ui.pruneDismissals()
+        assert(ui.dismissals.isEmpty && restores == 0)
+        ui.didDismiss(target, entries: ["one\na"])
+        ui.didDismiss(target, entries: ["one\nb"]) // Same chat again: one row, both sets.
+        assert(ui.dismissals.count == 1 && ui.dismissals[0].entries == ["one\na", "one\nb"])
+        ui.didDismiss(target, entries: []) // Nothing new: no extra row.
+        assert(ui.dismissals.count == 1)
+        ui.completeUndo(ui.dismissals[0].id, error: "Couldn't undo. Please retry.")
+        ui.rebuild()
+        assert(labels().contains("Couldn't undo. Please retry.") && ui.dismissals.count == 1)
+        ui.replyChat = target
+        ui.dismissAfterSend.insert(target.key)
+        ui.dismissFailed(target, error: "Couldn't save the dismissal. Please retry.")
+        assert(ui.sendStatuses[target.key] == "Submitted to Telegram. Not dismissed: Couldn't save the dismissal. Please retry.")
+        ui.replyChat = nil
+        try? FileManager.default.removeItem(at: root.appendingPathComponent("widget-dismissed.json"))
+    }
+    print("PASS: Dismiss → \"Dismissed <Name> · Undo\" row restores exactly those IDs, survives the popover closing, ignores double clicks and expires after 10 s")
     for service in ["Telegram", "WhatsApp"] {
         let muteCache = try Cache(path: path, service: service)
         try expect(muteCache.rows().count == 2)
@@ -3025,6 +3215,11 @@ func renderUITests(_ directory: String) throws {
     controller.readAccepted.removeAll()
     controller.state = Snapshot(chats: [chat], syncOffline: true)
     try save("18-offline-expanded")
+    controller.expanded.removeAll()
+    controller.state = demoSnapshot()
+    controller.didDismiss(UnreadChat(id: "priya", name: "Priya", service: "WhatsApp", count: 1, latest: 1, cachePath: "demo-wa"), entries: ["priya\n1"])
+    try save("19-dismiss-undo")
+    controller.dismissals.removeAll()
     print("Rendered actual native views: \(directory)")
 }
 
