@@ -2351,27 +2351,51 @@ void UiModel::Impl::MessageHandler(std::shared_ptr<ServiceMessage> p_ServiceMess
         std::shared_ptr<ReceiveStatusNotify> receiveStatusNotify = std::static_pointer_cast<ReceiveStatusNotify>(
           p_ServiceMessage);
         std::string userId = receiveStatusNotify->userId;
+        std::string aliasId = receiveStatusNotify->aliasId;
+        if (!aliasId.empty())
+        {
+          auto& phone = m_PresenceAliasPhones[profileId][aliasId];
+          const auto number = userId.substr(0, userId.find('@'));
+          if (phone != number)
+          {
+            phone = number;
+            m_NextPresenceSelectionMs = 0;
+          }
+        }
+        else if (PresenceContacts::Service(profileId) == "WhatsApp" && HasIdSuffix(userId, "@lid"))
+        {
+          const auto phone = PresenceContacts::Phone(GetPresenceContactPhone(profileId, userId));
+          if (!phone.empty())
+          {
+            aliasId = userId;
+            userId = phone + "@s.whatsapp.net";
+          }
+        }
         bool isOnline = receiveStatusNotify->isOnline;
         int64_t timeSeen = receiveStatusNotify->timeSeen;
         bool recently = receiveStatusNotify->recently;
         LOG_TRACE("received user %s is %s seen %lld", userId.c_str(),
                   (isOnline ? "online" : "away"), timeSeen);
-        m_UserOnline[profileId][userId] = isOnline;
-        m_UserRecently[profileId][userId] = recently;
-        if (timeSeen != -1)
+        auto updateUserStatus = [&](const std::string& id)
         {
-          m_UserTimeSeen[profileId][userId] = timeSeen;
-        }
-        else if (!isOnline)
-        {
-          // A hidden/unavailable timestamp must not leave an old last-seen
-          // value presented as the peer's current shared status.
-          m_UserTimeSeen[profileId].erase(userId);
-        }
+          m_UserOnline[profileId][id] = isOnline;
+          m_UserRecently[profileId][id] = recently;
+          if (timeSeen != -1)
+          {
+            m_UserTimeSeen[profileId][id] = timeSeen;
+          }
+          else if (!isOnline)
+          {
+            // A hidden timestamp must invalidate the last shared value.
+            m_UserTimeSeen[profileId].erase(id);
+          }
+        };
+        updateUserStatus(userId);
+        if (!aliasId.empty()) updateUserStatus(aliasId);
         if (UiConfig::GetNum("presence_poll_enabled") != 0 && GetPresencePollCount(profileId) > 0)
         {
           m_PresencePoller.RecordStatus(SteadyTimeMSec(), TimeUtil::GetCurrentTimeMSec(),
-                                        profileId, userId, isOnline, timeSeen, recently);
+                                        profileId, userId, isOnline, timeSeen, recently, aliasId);
         }
         UpdateStatus();
       }
@@ -2821,6 +2845,24 @@ void UiModel::Impl::RefreshPresenceAvailability(int64_t p_SteadyMs)
   }
 }
 
+std::string UiModel::Impl::GetPresenceContactPhone(const std::string& p_ProfileId, const std::string& p_UserId) const
+{
+  if (PresenceContacts::Service(p_ProfileId) == "WhatsApp")
+  {
+    if (HasIdSuffix(p_UserId, "@s.whatsapp.net")) return p_UserId.substr(0, p_UserId.find('@'));
+    const auto aliases = m_PresenceAliasPhones.find(p_ProfileId);
+    if (aliases != m_PresenceAliasPhones.end())
+    {
+      const auto alias = aliases->second.find(p_UserId);
+      if (alias != aliases->second.end()) return alias->second;
+    }
+  }
+  const auto book = m_ContactInfos.find(p_ProfileId);
+  if (book == m_ContactInfos.end()) return "";
+  const auto contact = book->second.find(p_UserId);
+  return contact == book->second.end() ? "" : contact->second.phone;
+}
+
 void UiModel::Impl::SelectPresenceContacts()
 {
   std::map<std::string, size_t> counts;
@@ -2844,18 +2886,14 @@ void UiModel::Impl::SelectPresenceContacts()
           HasIdSuffix(id, "@newsletter") || HasIdSuffix(id, "@broadcast")) return false;
       return book == m_ContactInfos.end() || !book->second.count(id) || !book->second.at(id).isSelf;
     };
-    auto phone = [&](const std::string& id) {
-      if (PresenceContacts::Service(profileId) == "WhatsApp" && HasIdSuffix(id, "@s.whatsapp.net"))
-        return id.substr(0, id.size() - std::string("@s.whatsapp.net").size());
-      return book != m_ContactInfos.end() && book->second.count(id) ? book->second.at(id).phone : "";
-    };
     std::set<std::string> present;
     const auto chats = m_ChatInfos.find(profileId);
     if (chats != m_ChatInfos.end())
       for (const auto& chat : chats->second)
         if (eligible(chat.first))
         {
-          contacts.push_back({{profileId, chat.first}, phone(chat.first), chat.second.lastMessageTime, true});
+          contacts.push_back({{profileId, chat.first}, GetPresenceContactPhone(profileId, chat.first),
+                              chat.second.lastMessageTime, true});
           present.insert(chat.first);
         }
     // A matched private contact can be queried even when this account has
@@ -2864,7 +2902,7 @@ void UiModel::Impl::SelectPresenceContacts()
       for (const auto& contact : book->second)
         if (!present.count(contact.first) && PresenceContacts::PrivateId({profileId, contact.first}) &&
             eligible(contact.first))
-          contacts.push_back({{profileId, contact.first}, phone(contact.first), 0, false});
+          contacts.push_back({{profileId, contact.first}, GetPresenceContactPhone(profileId, contact.first), 0, false});
   }
   std::string error;
   const auto links = PresenceContacts::ReadLinks(FileUtil::GetApplicationDir() + "/presence-contact-links.json", error);
@@ -2956,9 +2994,12 @@ void UiModel::Impl::ProcessPresencePoll()
       profileFastMs = telegramIntervalMs;
     }
 
+    // A silent WhatsApp subscription doesn't establish privacy. Recheck
+    // hidden contacts at a low rate so they can recover without opening a chat.
+    const int64_t hiddenRecheckMs = PresenceContacts::Service(profileId) == "WhatsApp" ? 30 * 60 * 1000 : 0;
     const std::vector<std::string> due =
       m_PresencePoller.Tick(steadyMs, nowMs, profileId, orderedIds, profileSlowMs,
-                            profileFastMs, hiddenDetectMs, canObserve);
+                            profileFastMs, hiddenDetectMs, canObserve, hiddenRecheckMs);
 
     for (const std::string& userId : due)
     {

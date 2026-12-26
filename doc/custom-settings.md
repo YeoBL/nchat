@@ -155,9 +155,11 @@ presence_poll_hidden_detect_sec=172800
   For example, `presence_poll_count=0` with `presence_poll_count_telegram=200`
   and the default WhatsApp setting polls only Telegram, provided
   `presence_poll_enabled=1`.
-- A higher Telegram count adds local TDLib cache reads and costs no server
-  requests. Each WhatsApp contact uses a server-side presence subscription,
-  so keep the WhatsApp count moderate.
+- A higher Telegram count adds local TDLib cache reads. WhatsApp uses a
+  server-side subscription for each known address. A contact with a linked
+  phone-number JID and `@lid` JID takes one slot in the recent-chat limit.
+  nchat subscribes to both addresses when it knows the pair. A contact with
+  only a LID is subscribed using that LID.
 - Cross-service selection uses complete phone numbers and the existing saved
   matches in `presence-contact-links.json`, with the same matching rules as
   the presence viewer. Edit manual matches with `m` in `nchat-presence`.
@@ -172,17 +174,16 @@ presence_poll_hidden_detect_sec=172800
   this often (`"hb":1` lines). Heartbeat lines are cached re-affirmations of
   the most recent genuine observation: they prove the poller kept running,
   not that the status was freshly confirmed at that moment.
-- `presence_poll_hidden_detect_sec` is the observation window (default 2
-  days) after which contacts that never showed any online/last-seen data are
-  treated as having their status hidden and are skipped from polling. Setting
-  it to 0 disables hidden detection. Only time actually spent in the poll set
-  while the account can receive presence counts toward the window: pauses,
-  disconnects and (for WhatsApp) announced-offline periods do not count, and
-  a long single gap can credit at most five minutes. If such a contact later
-  shows data (for example, through a service push), it returns to the poll
-  set. To re-detect everyone from scratch, stop nchat and delete the
-  contents of `~/.config/nchat/presence/` (deleting them while nchat runs
-  does not reset its in-memory bookkeeping).
+- `presence_poll_hidden_detect_sec` sets the observation window (default 2
+  days). Contacts with no observable online or last-seen data by then are
+  marked hidden and leave the regular polling schedule. Set it to 0 to
+  disable new hidden marks. Eligible time accrues while a contact is selected
+  and the account can receive presence, capped at five minutes per gap.
+  Selected hidden WhatsApp contacts get an initial probe within their normal
+  interval when available, then a recheck roughly every 30 minutes. A genuine
+  online or last-seen observation clears the mark for that history ID and
+  resumes regular polling. To re-detect everyone from scratch, stop nchat
+  and delete the contents of `~/.config/nchat/presence/`.
 
 The history is stored under `~/.config/nchat/presence/` as one JSONL file per
 account (`history.<hex-encoded-profile>.jsonl`) plus a small state file.
@@ -198,6 +199,10 @@ Each sample line is
 values 1 and 2 mean Telegram's coarse "last month"/"last week" status, 0 is
 reserved, and -1 means unknown or hidden; heartbeat re-affirmations add
 `"hb":1`. Lines with `"mark":"hidden"` record when a contact was skipped.
+WhatsApp observations and heartbeats use the phone-number JID when the
+mapping is known and the `@lid` JID otherwise. Existing history keeps its
+original IDs, so a contact with older LID records can have a separate row in
+`nchat-presence list`. The CLI reads literal and hex-encoded WhatsApp JIDs.
 Only genuine service observations are recorded, never guesses derived from
 the UI display state. Telegram sampling reads TDLib's local user cache (an
 offline read — no per-user server request); the server-side freshness comes

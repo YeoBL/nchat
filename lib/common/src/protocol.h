@@ -768,6 +768,7 @@ public:
     : ServiceMessage(p_ProfileId) { }
   virtual MessageType GetMessageType() const { return ReceiveStatusNotifyType; }
   std::string userId;
+  std::string aliasId; // optional alternate address of the same presence identity
   bool isOnline = false;
   int64_t timeSeen = -1;
   bool recently = false; // coarse "seen recently" status (Telegram), no exact time

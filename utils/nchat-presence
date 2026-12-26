@@ -297,6 +297,16 @@ def iter_records(directory, profile_filter=None, since=None, until=None):
                     continue
                 if until is not None and record["ts"] > until:
                     continue
+                if profile.startswith("WhatsApp") and "@" not in record["u"]:
+                    # Some older history encodes WhatsApp ids as hex. Decode
+                    # only complete JIDs so arbitrary legacy ids stay intact.
+                    try:
+                        jid = bytes.fromhex(record["u"]).decode("ascii")
+                    except (ValueError, UnicodeDecodeError):
+                        jid = ""
+                    user, _, server = jid.partition("@")
+                    if user.isdigit() and server in ("lid", "s.whatsapp.net"):
+                        record["u"] = jid
                 yield profile, record
         except OSError as exc:
             warn("error while reading %s: %s" % (path, exc))
@@ -1960,6 +1970,8 @@ def self_test():
                                      "history." + whatsapp_profile.encode().hex() + ".jsonl")
         with open(whatsapp_path, "w", encoding="utf-8") as fh:
             fh.write('{"ts":1700000000000,"u":"999888777666@s.whatsapp.net","on":1,"seen":-1,"recent":0}\n')
+            old_uid = "999888777666@s.whatsapp.net".encode().hex()
+            fh.write(json.dumps({"ts": 1699999999000, "u": old_uid, "on": 0, "seen": -1}) + "\n")
             fh.write('{"ts":1700000100000,"u":"111222333444@lid","on":0,"seen":-1,"recent":0}\n')
             fh.write('{"ts":1700000200000,"u":"6581@s.whatsapp.net","on":0,"seen":-1,"recent":0}\n')
         history_dir = os.path.join(appdir, "history", profile)
@@ -2041,6 +2053,11 @@ def self_test():
             cmd_summary(args)
         check("Lid Name <999888777666>" in output.getvalue(),
               "WhatsApp phone-column resolution through a LID entry")
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            cmd_list(args)
+        check("(2 samples, 1 online, 0 heartbeats)" in output.getvalue(),
+              "hex and raw WhatsApp JIDs aggregate under the same legacy output id")
         # A masked phone must never resolve a full JID.
         args.pattern = "Masked Name"
         try:

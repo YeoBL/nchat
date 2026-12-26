@@ -108,12 +108,13 @@ int main()
   }
   for (const auto seconds : {1793872800, 0})
   {
-    statusNotify(-801, strdup("person@s.whatsapp.net"), 0, seconds);
+    statusNotify(-801, strdup("person@s.whatsapp.net"), strdup("alias@lid"), 0, seconds);
     assert(provider->m_RequestsQueue.size() == 1);
     auto deferred = std::static_pointer_cast<DeferNotifyRequest>(provider->m_RequestsQueue.front());
     provider->m_RequestsQueue.pop_front();
     auto event = std::static_pointer_cast<ReceiveStatusNotify>(deferred->serviceMessage);
     assert(event->userId == "person@s.whatsapp.net" && !event->isOnline);
+    assert(event->aliasId == "alias@lid");
     assert(event->timeSeen == (seconds ? 1793872800000LL : TimeSeenNone));
   }
   // Actual Go-to-C++ connection flags must reach the UI on socket reconnect,

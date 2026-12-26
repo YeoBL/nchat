@@ -469,7 +469,7 @@ static void TestPairedPresencePoll()
   model.ProcessPresencePoll();
   const auto& tracked = model.m_PresencePoller.m_Tracked;
   assert(tracked.at(telegram) == (std::unordered_set<std::string>{tgA, tgB}));
-  assert(tracked.at(whatsapp) == (std::unordered_set<std::string>{waA, waB, manual, noChat}));
+  assert(tracked.at(whatsapp) == (std::unordered_set<std::string>{waA, waB, manual}));
   assert(model.m_PresenceContacts.at(whatsapp).front() != waB); // Telegram recency promotes A's counterpart.
   assert(model.m_PresenceContacts.at(telegram).front() == tgA);
   assert(PresenceContacts::Phone("+1 (555) 000-0001") == "15550000001");
@@ -492,15 +492,15 @@ static void TestPairedPresencePoll()
   FileUtil::WriteFile(linksPath, "{\"version\":1,\"links\":[[false,false]]}");
   model.SelectPresenceContacts();
   assert(!model.m_PresenceLinksError.empty());
-  assert(model.m_PresenceContacts.at(whatsapp).size() == 3);
+  assert(model.m_PresenceContacts.at(whatsapp).size() == 2);
   FileUtil::WriteFile(linksPath, links); assert(chmod(linksPath.c_str(), 0644) == 0);
   model.SelectPresenceContacts();
   assert(!model.m_PresenceLinksError.empty());
-  assert(model.m_PresenceContacts.at(whatsapp).size() == 3);
+  assert(model.m_PresenceContacts.at(whatsapp).size() == 2);
   assert(chmod(linksPath.c_str(), 0600) == 0);
   model.SelectPresenceContacts();
   assert(model.m_PresenceLinksError.empty());
-  assert(model.m_PresenceContacts.at(whatsapp).size() == 4);
+  assert(model.m_PresenceContacts.at(whatsapp).size() == 3);
   assert(unlink(linksPath.c_str()) == 0);
   assert(symlink("missing", linksPath.c_str()) == 0);
   model.SelectPresenceContacts();
@@ -508,7 +508,7 @@ static void TestPairedPresencePoll()
   assert(unlink(linksPath.c_str()) == 0);
   model.SelectPresenceContacts();
   assert(model.m_PresenceLinksError.empty());
-  assert(model.m_PresenceContacts.at(whatsapp).size() == 3);
+  assert(model.m_PresenceContacts.at(whatsapp).size() == 2);
   UiConfig::SetNum("presence_poll_count", 0);
   model.SelectPresenceContacts();
   assert(model.m_PresenceContacts.empty());
