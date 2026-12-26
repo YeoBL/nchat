@@ -29,7 +29,7 @@ Features
 - Show message read and edited indicators
 - Show user status (online, away, typing)
 - Browse one row per person with Telegram/WhatsApp status columns using
-  `nchat-presence`, with automatic status/history updates, name search, contact linking and keyboard navigation
+  `nchat-presence`, with automatically refreshed status/history, name search, contact linking and F1/? help
 - Jump to next unread chat
 - Archive, pin and delete chats
 - Search messages within a chat

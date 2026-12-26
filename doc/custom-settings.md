@@ -208,7 +208,8 @@ offline.
 
 ### Latest reported status screen
 
-Run `nchat-presence` or `nchat-presence current` for one row per person, with
+Run `nchat-presence` or `nchat-presence current` for one row per person;
+`nchat-presence <name>` opens the same view filtered by name. It has
 separate Telegram and WhatsApp columns. Matching complete phone numbers join
 automatically, as do the same service identity across accounts. Each column
 keeps its own status and timestamps. A dash means that service has no contact in
@@ -218,22 +219,36 @@ status list and open activity history check for local updates every second.
 They reload changed files automatically while preserving your search, selected
 person and the history period you are viewing. Temporary read errors retry
 automatically. An already-running viewer needs one reopen after an upgrade.
-Reports older than five minutes are labelled old or unconfirmed. Cached
-heartbeats do not renew freshness. Flags render as country letters, with emoji
+The header says **Auto-refresh**. Cached heartbeats do not renew freshness.
+The list, details, history and `--plain` use these labels:
+
+| Report | Label |
+|---|---|
+| Online report at most five minutes old / older | `Reported online · … ago` / `Was online · … ago` |
+| Report more than a minute in the future | `Clock mismatch` |
+| Exact last seen | `Last seen today …` or `Last seen <date> …` |
+| Telegram coarse status | `Seen recently`, `Within a week` or `Within a month` |
+| Old offline or coarse report | ` · stale` appended |
+| Hidden / linked without samples / no contact on service | `Unavailable` / `No report` / `—` |
+| History open interval / lost end | `No end observed` / `End unknown` |
+
+The details under the list distinguish **Checked** (poll time) from **Last seen**
+(the service report). Flags render as country letters, with emoji
 modifiers and joiners simplified for stable terminal columns.
 
-Use arrows or j/k to select, Tab to cycle All/WhatsApp/Telegram, and /, Ctrl+F
+Use arrows or j/k to select, Tab to cycle All/Telegram/WhatsApp, and /, Ctrl+F
 or f to search names, aliases or numbers. Formatted numbers with spaces, plus
 signs, parentheses and hyphens work. Results filter as you type. Enter finishes
-the query and arrow/page keys immediately navigate its results. Esc clears, r reads the
-cache again and q to quit. Page Up/Page Down and g/G move through longer lists.
+the query and arrow/page keys immediately navigate its results. Esc cancels
+search, r reads the cache again and q quits. F1 or ? opens help outside text
+entry. Page Up/Page Down and g/G move through longer lists.
 Tab filters people who have the selected service while preserving both columns.
 Press **Enter** on a selected contact to open their online activity, newest
 first. The wide table shows a full date, start/end times including seconds,
 estimated duration and full service name. Cross-midnight ends include their
-own date. Narrow windows show the same details in compact cards. Missing end
-times say **Not recorded**, and their duration is **Unknown**. Exact last-seen
-reports outside observed online periods are also shown, marked with `*`.
+own date. Narrow windows show the same details in compact cards. Open or lost
+end times say **No end observed** or **End unknown**, and their duration is
+**Unknown**. Exact last-seen reports outside observed online periods are also shown, marked with `*`.
 Their reported time appears in the End column, with Unknown start and duration.
 This includes activity reported after a logging gap, such as a computer restart.
 Repeated timestamps and reports covered by an observed period are suppressed.
@@ -242,17 +257,16 @@ sample, so their actual start may be earlier. The footer shows your position in
 the history. Arrow/page keys and g/G navigate, r reloads while preserving your
 position, and q or Esc returns to contacts. The legacy `show` command prints the
 underlying samples.
-The list itself uses columns from 45 terminal columns and compact person
-cards below that width. `--plain` prints the paired-column snapshot and is
+The list uses proportional columns when values fit and compact person cards
+when they do not. `--plain` prints the paired-column snapshot and is
 selected automatically for piped output. `NO_COLOR=1` requests monochrome.
-The screen updates displayed ages between refreshes. Press r for newer
-records.
+The screen updates displayed ages between automatic refreshes.
 
 When phone metadata is missing, select a person and press **m**. Choose their
 contact on the other service by typing their name or number immediately. Use
 arrows to choose and press Enter once to link, or Escape to cancel. The picker
-includes cached private contacts that have no presence observations, excludes
-self/group identities, and places matching names first. People already paired
+shows each contact’s service and name, includes cached private contacts without
+presence observations, excludes self/group identities, and places matching names first. People already paired
 with the source service are excluded. A conflicting second link to the same
 account is rejected under the preference lock. Use u to unlink before changing
 a match. A linked counterpart
@@ -293,6 +307,38 @@ online right now. WhatsApp contacts are matched by their full JID
 through the cache's phone column only for complete, unmasked numbers
 (masked entries stay ids). The helper only reads the local files; it never
 contacts any service.
+
+## Menu-bar unread widget
+
+The widget pins ★ favourites above other chats, newest first within each group.
+Its tooltip starts with the icon colour and its meaning; relative ages update
+while the popover is open. **Previewing sends no read receipts**.
+
+Expand a chat to use **Message…** or **Mark as read…**. Mark as read asks for
+confirmation, sends read receipts even when nchat's F7 receipts are off, and
+processes more than 100 captured messages in batches of 100. Telegram may
+also mark older messages read. A failed or incomplete batch is reported.
+**Dismiss** hides the displayed messages locally; **Undo** restores the IDs
+from that dismissal for 10 seconds. New messages remain eligible to appear.
+
+In the composer, ⌘↩ sends, ⌥⌘↩ sends and dismisses, and ⌃⌘↩ sends and
+marks read after acceptance without another confirmation. The latter also sends
+read receipts when F7 is off. Enter inserts a newline. Cut, Paste and Undo are
+available in the composer. Quit asks for confirmation when drafts exist.
+Accepted sends are not proof of delivery; service and connectivity limits apply.
+
+## Read-only chat peek
+
+Run `nchat-peek` to choose a cached chat; there is no launch key. The picker and viewer state that previewing sends no read receipts; the viewer
+shows **Preview · no read receipts**. In the viewer, Esc or q returns to
+the picker with its query and selection restored; Esc in the picker exits and
+Ctrl+C exits. F1 or ? opens help, and F9 jumps to the newest message.
+
+Use / to find text in the current chat. Search covers unwrapped message headers,
+quotes and text, highlights matches and fills in the last query. n/N move to the
+next/previous match and indicate when the search wraps. Enter applies a search;
+Esc cancels it. Cached content and explicit downloads remain subject to service
+availability.
 
 ### Complete emoji in Kitty and GNU Screen
 
