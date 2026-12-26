@@ -535,6 +535,37 @@ final class ChatActionButton: NSButton {
     var chat: UnreadChat?
 }
 
+// Inline read-receipt confirmation. Cancel is the default (Return) button,
+// but never steals Return from the message box while someone is typing.
+final class ConfirmButton: NSButton {
+    var chat: UnreadChat?
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if let text = window?.firstResponder as? NSTextView, text.isEditable { return false }
+        return super.performKeyEquivalent(with: event)
+    }
+}
+
+// The bridge accepts at most 100 IDs per request; above that the widget
+// refuses rather than marking a partial or batched set.
+let markReadLimit = 100
+let markReadLimitText = "More than 100 unread messages. Open the chat in nchat and press F8 to mark loaded messages read."
+let markReadOfflineText = "Start nchat to mark messages as read"
+let markReadAcceptedText = "Read request accepted · waiting for nchat to update"
+let markReadUnknownText = "Read status not confirmed. Check the app before retrying."
+
+func markReadPrompt(_ chat: UnreadChat) -> String {
+    let count = chat.messageIDs.count
+    return "Mark \(count) \(count == 1 ? "message" : "messages") in \(clean(chat.name)) on \(chat.service) as read? " +
+        "This sends read receipts, even with receipts off in nchat."
+}
+
+enum SendMode { case send, sendAndMarkRead }
+
+enum AfterSend {
+    case markRead(UnreadChat)
+    case skipRead(String)
+}
+
 final class PollButton: NSButton {
     var chat: UnreadChat?
     var messageID = ""
@@ -593,7 +624,7 @@ final class ChatButton: NSButton {
 }
 
 class ReplyTextView: NSTextView {
-    var onSubmit: ((Bool) -> Void)?
+    var onSubmit: ((SendMode) -> Void)?
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         let modifiers = event.modifierFlags.intersection([.command, .shift, .option, .control])
         if window?.firstResponder === self, event.type == .keyDown, modifiers == [.command] || modifiers == [.command, .shift] {
@@ -613,7 +644,7 @@ class ReplyTextView: NSTextView {
               modifiers == [.command] || modifiers == [.command, .control] else {
             return super.performKeyEquivalent(with: event)
         }
-        if !event.isARepeat { onSubmit?(modifiers.contains(.control)) }
+        if !event.isARepeat { onSubmit?(modifiers.contains(.control) ? .sendAndMarkRead : .send) }
         return true
     }
 }
@@ -642,7 +673,7 @@ final class UnreadPopoverController: NSViewController, NSTextViewDelegate {
     var sending: Set<String> = []
     var sendStatuses: [String: String] = [:]
     var unconfirmedTexts: [String: String] = [:]
-    var markReadAfterSend: [String: UnreadChat] = [:]
+    var afterSend: [String: AfterSend] = [:]
     var state = Snapshot()
     var expanded: Set<String> = []
     var previews: [String: [PreviewMessage]] = [:]
@@ -659,6 +690,12 @@ final class UnreadPopoverController: NSViewController, NSTextViewDelegate {
     var polls: [String: WidgetPollState] = [:]
     var markingRead: Set<String> = []
     var actionErrors: [String: String] = [:]
+    // Frozen when the confirmation opens; later arrivals never enlarge it.
+    var confirmingRead: [String: UnreadChat] = [:]
+    var readStatuses: [String: String] = [:]
+    var readAccepted: Set<String> = []
+    var readAfterSend: Set<String> = []
+    private var focusConfirmKey: String?
     var onResize: ((NSSize) -> Void)?
     var onOpenImage: (URL) -> Void = openFullImageInPreview
     var onImageOpenError: (String) -> Void = imageOpenError
@@ -730,7 +767,7 @@ final class UnreadPopoverController: NSViewController, NSTextViewDelegate {
         replyField.delegate = self
         replyField.allowsUndo = true
         replyField.setAccessibilityLabel("Message text. Command Return sends; Control Command Return sends and marks as read.")
-        replyField.onSubmit = { [weak self] markRead in self?.submitReply(markRead: markRead) }
+        replyField.onSubmit = { [weak self] mode in self?.submitReply(mode) }
         replyScroll.documentView = replyField
         composer.addSubview(replyScroll)
         sendButton.bezelStyle = .rounded
@@ -785,7 +822,8 @@ final class UnreadPopoverController: NSViewController, NSTextViewDelegate {
     }
 
     override func cancelOperation(_ sender: Any?) {
-        if replyChat != nil { closeComposer() }
+        if !confirmingRead.isEmpty { confirmingRead.removeAll(); rebuild() }
+        else if replyChat != nil { closeComposer() }
         else if expanded.isEmpty { onClose?() } else { onCollapse?() }
     }
 
@@ -953,8 +991,9 @@ final class UnreadPopoverController: NSViewController, NSTextViewDelegate {
     @discardableResult
     func label(_ text: String, x: CGFloat, y: CGFloat, width: CGFloat, size: CGFloat = 13,
                bold: Bool = false, secondary: Bool = false, lines: Int = 1,
-               selectable: Bool = false, parent: NSView? = nil) -> CGFloat {
+               selectable: Bool = false, parent: NSView? = nil, alignment: NSTextAlignment = .natural) -> CGFloat {
         let field = NSTextField(wrappingLabelWithString: text)
+        field.alignment = alignment
         field.font = .systemFont(ofSize: size, weight: bold ? .semibold : .regular)
         field.textColor = secondary ? .secondaryLabelColor : .labelColor
         field.isSelectable = selectable
@@ -1030,21 +1069,23 @@ final class UnreadPopoverController: NSViewController, NSTextViewDelegate {
             button.addSubview(chevron)
             document.addSubview(button)
             y += 66
-            for (title, x, action) in [("Clear", CGFloat(58), #selector(clearChat(_:))),
-                                        (markingRead.contains(chat.key) ? "Marking…" : "Mark as read", CGFloat(134), #selector(markChatRead(_:)))] {
-                let control = ChatActionButton(title: title, target: self, action: action)
-                control.chat = chat
-                control.bezelStyle = .rounded
-                control.font = .systemFont(ofSize: 11)
-                control.frame = NSRect(x: x, y: y, width: title == "Clear" ? 68 : 112, height: 24)
-                control.isEnabled = !markingRead.contains(chat.key)
-                control.toolTip = title == "Clear" ? "Dismiss these notifications only. Messages stay unread in the app." : "Mark these messages as read in \(chat.service). Sends read receipts."
-                control.setAccessibilityLabel("\(title): \(chat.name)")
-                document.addSubview(control)
-            }
+            // Rows offer only the receipt-free Dismiss; marking read needs an
+            // expanded chat and an explicit confirmation.
+            let dismiss = ChatActionButton(title: "Dismiss", target: self, action: #selector(clearChat(_:)))
+            dismiss.chat = chat
+            dismiss.bezelStyle = .rounded
+            dismiss.font = .systemFont(ofSize: 11)
+            dismiss.frame = NSRect(x: 58, y: y, width: 76, height: 24)
+            dismiss.isEnabled = !markingRead.contains(chat.key)
+            dismiss.toolTip = "Hide these notifications from the widget. Messages stay unread in the app."
+            dismiss.setAccessibilityLabel("Dismiss: \(clean(chat.name))")
+            document.addSubview(dismiss)
             y += 30
             if let error = actionErrors[chat.key] {
                 y += label(error, x: 60, y: y, width: width - 85, size: 11, secondary: true, lines: 3) + 8
+            }
+            if !isExpanded, let status = readStatus(chat) {
+                y += label(status, x: 60, y: y, width: width - 85, size: 11, secondary: true, lines: 3) + 8
             }
             if isExpanded {
                 if let messages = previews[chat.key] {
@@ -1102,6 +1143,7 @@ final class UnreadPopoverController: NSViewController, NSTextViewDelegate {
                 } else {
                     y += label(errors[chat.key] ?? "Loading unread messages…", x: 60, y: y + 8, width: width - 85, secondary: true, lines: 2) + 24
                 }
+                var actionsHeight: CGFloat = 0
                 if let reference = previews[chat.key]?.last, !reference.id.isEmpty {
                     let reply = ChatButton(frame: NSRect(x: 54, y: y + 3, width: 96, height: 28))
                     reply.title = "Message…"
@@ -1115,8 +1157,11 @@ final class UnreadPopoverController: NSViewController, NSTextViewDelegate {
                     reply.setAccessibilityLabel("Message \(clean(chat.name)) on \(chat.service)")
                     reply.toolTip = "Write a new message to this chat (not a quoted reply)"
                     document.addSubview(reply)
-                    y += 38
+                    actionsHeight = 38
                 }
+                if previews[chat.key] != nil, !chat.messageIDs.isEmpty {
+                    y = drawMarkRead(chat, y: y, actionsHeight: &actionsHeight)
+                } else { y += actionsHeight }
             }
             y += 6
         }
@@ -1157,11 +1202,127 @@ final class UnreadPopoverController: NSViewController, NSTextViewDelegate {
         updateComposer()
     }
 
+    func readStatus(_ chat: UnreadChat) -> String? {
+        readStatuses[chat.key] ?? (readAccepted.contains(chat.key) ? markReadAcceptedText : nil)
+    }
+
+    // Bottom of an expanded chat: "Mark N as read…" sits opposite Message…,
+    // with its offline reason, outcome and inline confirmation beneath.
+    func drawMarkRead(_ chat: UnreadChat, y start: CGFloat, actionsHeight: inout CGFloat) -> CGFloat {
+        var y = start
+        let busy = markingRead.contains(chat.key)
+        let count = chat.messageIDs.count
+        let mark = ChatActionButton(title: busy ? "Marking as read…" : "Mark \(count) as read…", target: self, action: #selector(beginMarkRead(_:)))
+        mark.chat = chat
+        mark.bezelStyle = .rounded
+        mark.font = .systemFont(ofSize: 12)
+        mark.sizeToFit()
+        let markWidth = max(120, mark.frame.width + 12)
+        mark.frame = NSRect(x: width - 16 - markWidth, y: y + 3, width: markWidth, height: 28)
+        mark.isEnabled = !state.syncOffline && !busy && confirmingRead[chat.key] == nil
+        mark.toolTip = state.syncOffline ? markReadOfflineText :
+            "Mark these messages as read in \(chat.service). Sends read receipts; asks first."
+        mark.setAccessibilityLabel("Mark \(count) \(count == 1 ? "message" : "messages") in \(clean(chat.name)) as read. Asks for confirmation.")
+        document.addSubview(mark)
+        actionsHeight = max(actionsHeight, 38)
+        y += actionsHeight
+        if state.syncOffline {
+            y += label(markReadOfflineText, x: 60, y: y - 4, width: width - 76, size: 11, secondary: true, alignment: .right) + 6
+        }
+        if let status = readStatus(chat) {
+            y += label(status, x: 60, y: y, width: width - 76, size: 11, secondary: true, lines: 3, alignment: .right) + 8
+        }
+        guard let frozen = confirmingRead[chat.key] else { return y }
+        let top = y + 2
+        y += 12
+        y += label(markReadPrompt(frozen), x: 60, y: y, width: width - 86, size: 12, lines: 0) + 4
+        if frozen.service == "Telegram" {
+            y += label("Telegram may also mark older messages read.", x: 60, y: y, width: width - 86, size: 11, secondary: true, lines: 0) + 4
+        }
+        y += 6
+        let cancel = ConfirmButton(title: "Cancel", target: self, action: #selector(cancelMarkRead(_:)))
+        let confirm = ConfirmButton(title: "Mark as read", target: self, action: #selector(confirmMarkRead(_:)))
+        for (button, x, buttonWidth) in [(confirm, width - 230, CGFloat(118)), (cancel, width - 106, CGFloat(84))] {
+            button.chat = frozen
+            button.bezelStyle = .rounded
+            button.font = .systemFont(ofSize: 12)
+            button.frame = NSRect(x: x, y: y, width: buttonWidth, height: 28)
+            document.addSubview(button)
+        }
+        cancel.keyEquivalent = "\r"
+        cancel.toolTip = "Keep messages unread (Esc)"
+        cancel.setAccessibilityLabel("Cancel, keep \(clean(frozen.name)) unread")
+        confirm.toolTip = "Send read receipts for these \(frozen.messageIDs.count) messages"
+        confirm.setAccessibilityLabel("Mark as read and send read receipts")
+        y += 40
+        let card = MessageCard(frame: NSRect(x: 46, y: top, width: width - 62, height: y - top - 4))
+        document.addSubview(card, positioned: .below, relativeTo: nil)
+        if focusConfirmKey == chat.key {
+            focusConfirmKey = nil
+            view.window?.makeFirstResponder(cancel)
+        }
+        return y
+    }
+
     @objc func clearChat(_ sender: ChatActionButton) {
         if let chat = sender.chat { onClear?(chat) }
     }
-    @objc func markChatRead(_ sender: ChatActionButton) {
-        if let chat = sender.chat { onMarkRead?(chat) }
+    @objc func beginMarkRead(_ sender: ChatActionButton) {
+        guard let key = sender.chat?.key, let current = state.chats.first(where: { $0.key == key }),
+              !markingRead.contains(key), confirmingRead[key] == nil else { return }
+        readStatuses[key] = nil
+        readAccepted.remove(key)
+        if state.syncOffline { readStatuses[key] = markReadOfflineText }
+        else if current.messageIDs.count > markReadLimit { readStatuses[key] = markReadLimitText }
+        else { confirmingRead[key] = current; focusConfirmKey = key }
+        rebuild()
+    }
+    @objc func cancelMarkRead(_ sender: ConfirmButton) {
+        guard let key = sender.chat?.key else { return }
+        confirmingRead.removeValue(forKey: key)
+        rebuild()
+    }
+    @objc func confirmMarkRead(_ sender: ConfirmButton) {
+        // Removing the frozen request first makes a second click a no-op.
+        guard let key = sender.chat?.key, let frozen = confirmingRead.removeValue(forKey: key) else { return }
+        if state.syncOffline { readStatuses[key] = markReadOfflineText; rebuild(); return }
+        requestMarkRead(frozen)
+    }
+
+    func requestMarkRead(_ chat: UnreadChat) {
+        guard !markingRead.contains(chat.key) else { return }
+        guard chat.messageIDs.count <= markReadLimit else { completeMarkRead(chat, outcome: .failed(markReadLimitText)); return }
+        readStatuses[chat.key] = nil
+        readAccepted.remove(chat.key)
+        markingRead.insert(chat.key)
+        rebuild()
+        onMarkRead?(chat)
+    }
+
+    func completeMarkRead(_ chat: UnreadChat, outcome: ReplyOutcome) {
+        markingRead.remove(chat.key)
+        let detail: String
+        switch outcome {
+        case .accepted:
+            readAccepted.insert(chat.key); readStatuses[chat.key] = nil; detail = markReadAcceptedText
+        case .failed(let error): readStatuses[chat.key] = error; detail = error
+        case .unknown: readStatuses[chat.key] = markReadUnknownText; detail = markReadUnknownText
+        }
+        if readAfterSend.remove(chat.key) != nil {
+            // The message itself already went out: report the read separately
+            // and never suggest sending it again.
+            if case .accepted = outcome { sendStatuses[chat.key] = "Submitted to \(chat.service). \(markReadAcceptedText)." }
+            else { sendStatuses[chat.key] = "Submitted to \(chat.service). Not marked as read: \(detail)" }
+            updateComposer()
+        }
+        rebuild()
+    }
+
+    // Chats that left the unread list take their transient read state along.
+    func pruneTransientState(keeping keys: Set<String>) {
+        confirmingRead = confirmingRead.filter { keys.contains($0.key) }
+        readStatuses = readStatuses.filter { keys.contains($0.key) }
+        readAccepted.formIntersection(keys)
     }
     @objc func toggle(_ sender: ChatButton) {
         if let chat = sender.chat { onToggle?(chat) }
@@ -1233,18 +1394,25 @@ final class UnreadPopoverController: NSViewController, NSTextViewDelegate {
     }
 
     @objc func sendReply() {
-        submitReply(markRead: false)
+        submitReply(.send)
     }
 
-    func submitReply(markRead: Bool) {
+    func submitReply(_ mode: SendMode) {
         guard let chat = replyChat, sendButton.isEnabled else { return }
         saveDraft()
-        if markRead {
+        afterSend.removeValue(forKey: chat.key)
+        if mode == .sendAndMarkRead {
             // The composer can outlive multiple unread-list refreshes. Capture
-            // the visible notification snapshot now, not when Reply was opened
-            // or after a delayed send acknowledgement (which could cover new arrivals).
-            markReadAfterSend[chat.key] = state.chats.first { $0.key == chat.key } ?? chat
-        } else { markReadAfterSend.removeValue(forKey: chat.key) }
+            // the visible notification snapshot now, not when the composer was
+            // opened or after a delayed send acknowledgement (which could cover
+            // new arrivals). A resumed draft whose chat is no longer listed
+            // has nothing current to mark: send only.
+            if let current = state.chats.first(where: { $0.key == chat.key }) {
+                afterSend[chat.key] = current.messageIDs.count > markReadLimit ? .skipRead(markReadLimitText) : .markRead(current)
+            } else {
+                afterSend[chat.key] = .skipRead("this chat is no longer in the unread list.")
+            }
+        }
         sending.insert(chat.key)
         updateComposer()
         onSend?(chat, replyReference, replyField.string)
@@ -1252,21 +1420,34 @@ final class UnreadPopoverController: NSViewController, NSTextViewDelegate {
 
     func completeReply(_ chat: UnreadChat, text: String, outcome: ReplyOutcome) {
         sending.remove(chat.key)
-        let readTarget = markReadAfterSend.removeValue(forKey: chat.key)
+        let next = afterSend.removeValue(forKey: chat.key)
+        let readSuffix = next == nil ? "" : " Nothing was marked as read."
+        var readTarget: UnreadChat?
         switch outcome {
         case .accepted:
             sendStatuses[chat.key] = "Submitted to \(chat.service)."
             if drafts[chat.key] == text { drafts[chat.key] = "" }
             if replyChat?.key == chat.key && replyField.string == text { setReplyText("") }
-        case .failed(let detail): sendStatuses[chat.key] = detail
+            switch next {
+            case .markRead(let target)? where markingRead.contains(target.key):
+                sendStatuses[chat.key] = "Submitted to \(chat.service). Not marked as read: a read request is already in progress."
+            case .markRead(let target)?:
+                sendStatuses[chat.key] = "Submitted to \(chat.service). Marking as read…"
+                readAfterSend.insert(chat.key)
+                readTarget = target
+            case .skipRead(let reason)?:
+                sendStatuses[chat.key] = "Submitted to \(chat.service). Not marked as read: \(reason)"
+            case nil: break
+            }
+        case .failed(let detail): sendStatuses[chat.key] = detail + readSuffix
         case .unknown:
-            sendStatuses[chat.key] = "Send unconfirmed. Check the chat before resending."
+            sendStatuses[chat.key] = "Send unconfirmed. Check the chat before resending." + readSuffix
             unconfirmedTexts[chat.key] = text
         }
         updateComposer()
         // Failed or ambiguous sends preserve unread state; never retry a send
         // automatically just to complete the separate read action.
-        if case .accepted = outcome, let target = readTarget { onMarkRead?(target) }
+        if let target = readTarget { requestMarkRead(target) }
     }
 }
 
@@ -1341,6 +1522,9 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     var replyTransport: (UnreadChat, String, String) -> ReplyOutcome = { chat, reference, text in
         WidgetReplyBridge.submit(cachePath: chat.cachePath, chatID: chat.id, referenceID: reference, text: text)
     }
+    var markReadTransport: (UnreadChat) -> ReplyOutcome = { chat in
+        WidgetReplyBridge.markRead(cachePath: chat.cachePath, chatID: chat.id, messageIDs: chat.messageIDs)
+    }
     var pollLoadTransport: (UnreadChat, String) -> PollLoadOutcome = { chat, id in
         WidgetReplyBridge.loadPoll(cachePath: chat.cachePath, chatID: chat.id, messageID: id)
     }
@@ -1355,6 +1539,8 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         content.onSend = { [weak self] chat, reference, text in self?.sendReply(chat, reference: reference, text: text) }
         content.onLoadPoll = { [weak self] chat, id in self?.loadPoll(chat, messageID: id) }
         content.onVotePoll = { [weak self] chat, id, choices in self?.votePoll(chat, messageID: id, choices: choices) }
+        content.onClear = { [weak self] chat in self?.chatAction(chat, markRead: false) }
+        content.onMarkRead = { [weak self] chat in self?.chatAction(chat, markRead: true) }
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -1388,8 +1574,6 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         content.onClose = { [weak self] in self?.popover.performClose(nil) }
         content.onCollapse = { [weak self] in self?.collapseChats() }
         content.onQuit = { NSApplication.shared.terminate(nil) }
-        content.onClear = { [weak self] chat in self?.chatAction(chat, markRead: false) }
-        content.onMarkRead = { [weak self] chat in self?.chatAction(chat, markRead: true) }
         if let index = CommandLine.arguments.firstIndex(of: "--demo") {
             let service = index + 1 < CommandLine.arguments.count ? CommandLine.arguments[index + 1] : "both"
             render(demoSnapshot(service))
@@ -1425,6 +1609,7 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         content.errors = content.errors.filter { keys.contains($0.key) }
         content.polls = content.polls.filter { entry in state.chats.contains { entry.key.hasPrefix($0.key + "\n") } }
         previewRequests = previewRequests.filter { keys.contains($0.key) }
+        content.pruneTransientState(keeping: keys)
         content.rebuild()
         for chat in state.chats where content.expanded.contains(chat.key) {
             if oldChats.first(where: { $0.key == chat.key }) != chat { loadPreview(chat) }
@@ -1533,43 +1718,46 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     func chatAction(_ chat: UnreadChat, markRead: Bool) {
+        if markRead { return markChatRead(chat) }
         guard !content.markingRead.contains(chat.key) else { return }
         if CommandLine.arguments.contains("--demo") {
-            content.actionErrors[chat.key] = "Demo only — no read receipts sent."
+            content.actionErrors[chat.key] = "Demo only — nothing dismissed."
             content.rebuild()
             return
         }
         content.actionErrors[chat.key] = nil
-        if markRead { content.markingRead.insert(chat.key) }
         content.rebuild()
-        if !markRead {
-            cacheQueue.async { [weak self] in
-                guard let self = self else { return }
-                do {
-                    try self.reader.clear(chat)
-                    let state = self.reader.snapshot()
-                    DispatchQueue.main.async { self.render(state) }
-                } catch {
-                    DispatchQueue.main.async {
-                        self.content.actionErrors[chat.key] = "Couldn't save the dismissal. Please retry."
-                        self.content.rebuild()
-                    }
+        cacheQueue.async { [weak self] in
+            guard let self = self else { return }
+            do {
+                try self.reader.clear(chat)
+                let state = self.reader.snapshot()
+                DispatchQueue.main.async { self.render(state) }
+            } catch {
+                DispatchQueue.main.async {
+                    self.content.actionErrors[chat.key] = "Couldn't save the dismissal. Please retry."
+                    self.content.rebuild()
                 }
             }
+        }
+    }
+
+    // The controller has already confirmed, frozen the IDs and claimed the busy flag.
+    func markChatRead(_ chat: UnreadChat) {
+        if CommandLine.arguments.contains("--demo") {
+            content.completeMarkRead(chat, outcome: .failed("Demo only — no read receipts sent."))
             return
         }
+        guard chat.messageIDs.count <= markReadLimit else {
+            content.completeMarkRead(chat, outcome: .failed(markReadLimitText))
+            return
+        }
+        let transport = markReadTransport
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            let outcome = WidgetReplyBridge.markRead(cachePath: chat.cachePath, chatID: chat.id, messageIDs: chat.messageIDs)
-            DispatchQueue.main.async {
-                guard let self = self else { return }
-                self.content.markingRead.remove(chat.key)
-                switch outcome {
-                case .accepted: break // Wait for confirmed cache updates; never fake a read.
-                case .failed(let error): self.content.actionErrors[chat.key] = error
-                case .unknown: self.content.actionErrors[chat.key] = "Read status not confirmed. Check the app before retrying."
-                }
-                self.content.rebuild()
-            }
+            let outcome = transport(chat)
+            // Accepted only means nchat took the request; the row stays until
+            // the cache confirms the read. Never fake a read locally.
+            DispatchQueue.main.async { self?.content.completeMarkRead(chat, outcome: outcome) }
         }
     }
 
@@ -1764,6 +1952,110 @@ func testWidgetPolls(_ root: URL) {
         }
     }
     print("PASS: actual widget poll controls→MenuBar→async transport; single/multiple choice, limits, results, current votes, withdrawal, busy/rejection/unknown guards, closed polls, wrapping and stale callbacks; no read or text-send actions")
+}
+
+func testMarkReadConfirmation() {
+    _ = NSApplication.shared
+    let window = NSWindow(contentRect: NSRect(x: -2000, y: -2000, width: 454, height: 700),
+                          styleMask: [.borderless], backing: .buffered, defer: false)
+    window.isReleasedWhenClosed = false
+    for service in ["WhatsApp", "Telegram"] {
+        let ui = UnreadPopoverController()
+        window.contentView = ui.view
+        let chat = UnreadChat(id: "confirm-chat", name: "Synthetic chat", service: service, count: 3, latest: 1,
+            cachePath: "/synthetic/\(service)_test/db.sqlite", messageIDs: ["a", "b", "c"])
+        var requests: [[String]] = []
+        ui.onMarkRead = { requests.append($0.messageIDs) }
+        ui.onSend = { _, _, _ in preconditionFailure("Mark as read must never send a message") }
+        ui.state = Snapshot(chats: [chat])
+        ui.rebuild()
+        func buttons<T: NSButton>(_ type: T.Type) -> [T] { ui.document.subviews.compactMap { $0 as? T } }
+        func markButton() -> ChatActionButton? { buttons(ChatActionButton.self).first { $0.action == #selector(UnreadPopoverController.beginMarkRead(_:)) } }
+        func labels() -> [String] { ui.document.subviews.compactMap { ($0 as? NSTextField)?.stringValue } }
+        assert(markButton() == nil) // Collapsed: no read action at all.
+        ui.expanded = [chat.key]
+        ui.previews[chat.key] = demoMessages()
+        ui.rebuild()
+        let mark = markButton()!
+        let message = buttons(ChatButton.self).first { $0.title == "Message…" }!
+        assert(mark.title == "Mark 3 as read…" && mark.isEnabled)
+        assert(mark.frame.minX - message.frame.maxX > 100 && abs(mark.frame.minY - message.frame.minY) < 0.5) // Opposite ends.
+        assert(mark.frame.maxX <= 454 - 16)
+        let lastCard = ui.document.subviews.filter { $0 is MessageCard }.map(\.frame.maxY).max()!
+        assert(mark.frame.minY >= lastCard) // After the messages.
+        mark.performClick(nil)
+        assert(requests.isEmpty && ui.confirmingRead[chat.key]?.messageIDs == ["a", "b", "c"])
+        let prompt = "Mark 3 messages in Synthetic chat on \(service) as read? This sends read receipts, even with receipts off in nchat."
+        assert(labels().contains(prompt))
+        assert(labels().contains("Telegram may also mark older messages read.") == (service == "Telegram"))
+        assert(!markButton()!.isEnabled)
+        let cancel = buttons(ConfirmButton.self).first { $0.title == "Cancel" }!
+        let confirm = buttons(ConfirmButton.self).first { $0.title == "Mark as read" }!
+        assert(cancel.keyEquivalent == "\r" && confirm.keyEquivalent.isEmpty && cancel.frame.minX > confirm.frame.maxX)
+        assert(window.firstResponder === cancel || !cancel.acceptsFirstResponder) // Focus follows Full Keyboard Access.
+        // Return in the message box types a newline; it never answers the prompt.
+        ui.replyChat = chat; ui.replyReference = "demo3"; ui.rebuild()
+        assert(window.makeFirstResponder(ui.replyField))
+        let returnKey = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+            windowNumber: window.windowNumber, context: nil, characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36)!
+        assert(!window.performKeyEquivalent(with: returnKey) && ui.confirmingRead[chat.key] != nil)
+        // Esc cancels the confirmation before closing the composer.
+        ui.cancelOperation(nil)
+        assert(ui.confirmingRead.isEmpty && ui.replyChat != nil && requests.isEmpty)
+        ui.closeComposer()
+        markButton()!.performClick(nil)
+        assert(window.makeFirstResponder(nil))
+        assert(window.performKeyEquivalent(with: returnKey) && ui.confirmingRead.isEmpty && requests.isEmpty) // Return = Cancel.
+        // Frozen IDs: arrivals after opening never enlarge the request.
+        markButton()!.performClick(nil)
+        var grown = chat; grown.messageIDs.append("arrived-later")
+        ui.state = Snapshot(chats: [grown])
+        ui.rebuild()
+        assert(labels().contains(prompt) && markButton()!.title == "Mark 4 as read…") // Prompt stays at the frozen 3.
+        let frozenConfirm = buttons(ConfirmButton.self).first { $0.title == "Mark as read" }!
+        frozenConfirm.performClick(nil)
+        ui.confirmMarkRead(frozenConfirm) // Double submission is ignored.
+        assert(requests == [["a", "b", "c"]] && ui.markingRead.contains(chat.key))
+        assert(markButton()!.title == "Marking as read…" && !markButton()!.isEnabled)
+        ui.completeMarkRead(grown, outcome: .accepted)
+        assert(labels().contains(markReadAcceptedText) && !ui.markingRead.contains(chat.key))
+        ui.pruneTransientState(keeping: [chat.key])
+        assert(ui.readAccepted.contains(chat.key)) // Stays until the chat leaves the list.
+        ui.pruneTransientState(keeping: [])
+        assert(ui.readAccepted.isEmpty && ui.readStatuses.isEmpty && ui.confirmingRead.isEmpty)
+        // Failure texts are read-specific, never the composer's "Draft kept".
+        for (outcome, text) in [(ReplyOutcome.failed(WidgetReplyBridge.markReadNotRunning), WidgetReplyBridge.markReadNotRunning),
+                                (.failed("Read request rejected. Reopen the widget and retry."), "Read request rejected. Reopen the widget and retry."),
+                                (.unknown, markReadUnknownText)] {
+            ui.markingRead.insert(chat.key)
+            ui.completeMarkRead(grown, outcome: outcome)
+            assert(labels().contains(text) && !text.contains("Draft"))
+        }
+        // More than 100: refuse without sending anything.
+        let large = UnreadChat(id: chat.id, name: chat.name, service: service, count: 101, latest: 1,
+            cachePath: chat.cachePath, messageIDs: (0...100).map { "id\($0)" })
+        ui.state = Snapshot(chats: [large]); ui.rebuild()
+        markButton()!.performClick(nil)
+        assert(ui.confirmingRead.isEmpty && requests.count == 1 && labels().contains(markReadLimitText))
+        ui.requestMarkRead(large)
+        assert(requests.count == 1 && ui.readStatuses[chat.key] == markReadLimitText)
+        // Offline: disabled with its reason; Dismiss stays available.
+        ui.readStatuses.removeAll()
+        ui.state = Snapshot(chats: [chat], syncOffline: true); ui.rebuild()
+        assert(!markButton()!.isEnabled && markButton()!.toolTip == markReadOfflineText && labels().contains(markReadOfflineText))
+        assert(buttons(ChatActionButton.self).first { $0.title == "Dismiss" }!.isEnabled)
+        ui.beginMarkRead(markButton()!)
+        assert(ui.confirmingRead.isEmpty && requests.count == 1)
+        // Going offline while the prompt is open still refuses to send.
+        ui.state = Snapshot(chats: [chat]); ui.rebuild()
+        markButton()!.performClick(nil)
+        ui.state = Snapshot(chats: [chat], syncOffline: true); ui.rebuild()
+        ui.confirmMarkRead(buttons(ConfirmButton.self).first { $0.title == "Mark as read" }!)
+        assert(requests.count == 1 && ui.readStatuses[chat.key] == markReadOfflineText)
+        window.contentView = nil
+    }
+    window.close()
+    print("PASS: Mark N as read… only inside an expanded chat, opposite Message…; inline confirmation (Telegram note, Cancel default, Return/Esc cancel, typing safe), frozen IDs, no double submission, >100 refused, offline disabled, accepted/failed read-specific texts")
 }
 
 func selfTest() throws {
@@ -2092,20 +2384,22 @@ func selfTest() throws {
     controller.onClear = { cleared = $0.key }
     controller.onMarkRead = { marked = $0.key }
     let actions = controller.document.subviews.compactMap { $0 as? ChatActionButton }
-    let clearControl = actions.first { $0.title == "Clear" }!
-    let readControl = actions.first { $0.title == "Mark as read" }!
-    for control in [clearControl, readControl] {
-        assert(controller.document.hitTest(NSPoint(x: control.frame.midX, y: control.frame.midY)) === control)
-    }
+    assert(actions.count == fixture.chats.count && actions.allSatisfy { $0.title == "Dismiss" }) // No one-click receipts on rows.
+    let clearControl = actions.first { $0.chat?.key == fixture.chats[0].key }!
+    assert(clearControl.toolTip == "Hide these notifications from the widget. Messages stay unread in the app.")
+    assert(controller.document.hitTest(NSPoint(x: clearControl.frame.midX, y: clearControl.frame.midY)) === clearControl)
     clearControl.performClick(nil)
     assert(cleared == fixture.chats[0].key && marked == nil)
-    readControl.performClick(nil)
-    assert(marked == fixture.chats[0].key)
     controller.markingRead.insert(fixture.chats[0].key)
     controller.rebuild()
     assert(controller.document.subviews.compactMap { $0 as? ChatActionButton }.filter { $0.chat?.key == fixture.chats[0].key }.allSatisfy { !$0.isEnabled })
     controller.markingRead.removeAll()
-    print("PASS: native Clear/Mark as read buttons hit correct chat independently; duplicate actions disabled while pending")
+    controller.state = Snapshot(chats: fixture.chats, syncOffline: true)
+    controller.rebuild()
+    assert(controller.document.subviews.compactMap { $0 as? ChatActionButton }.allSatisfy { $0.title == "Dismiss" && $0.isEnabled })
+    controller.state = fixture
+    controller.rebuild()
+    print("PASS: collapsed rows offer only Dismiss (receipt-free, also offline), which hits the correct chat; duplicate actions disabled while pending")
     var closed = false
     controller.onClose = { closed = true }
     controller.cancelOperation(nil)
@@ -2365,23 +2659,54 @@ func selfTest() throws {
     controller.completeReply(chat, text: "Keyboard draft 🐢", outcome: .accepted)
     assert(readTargets.isEmpty) // Plain send must not mark as read.
     keyboardDraft()
-    assert(key([.command, .control], repeated: true) && keyboardSends == 1)
-    assert(key([.command, .control]) && keyboardSends == 2 && readTargets.isEmpty)
+    assert(key([.command, .control]) && keyboardSends == 2) // Resumed draft: chat no longer listed.
+    controller.completeReply(chat, text: "Keyboard draft 🐢", outcome: .accepted)
+    assert(readTargets.isEmpty && controller.sendStatuses[chat.key] ==
+        "Submitted to Telegram. Not marked as read: this chat is no longer in the unread list.")
+    controller.state = fixture // Listed again: ⌃⌘Return may mark its current snapshot.
+    keyboardDraft()
+    assert(key([.command, .control], repeated: true) && keyboardSends == 2)
+    assert(key([.command, .control]) && keyboardSends == 3 && readTargets.isEmpty)
     controller.completeReply(chat, text: "Keyboard draft 🐢", outcome: .failed("Synthetic failure"))
     assert(readTargets.isEmpty && controller.replyField.string == "Keyboard draft 🐢")
-    assert(key([.command, .control]) && keyboardSends == 3)
+    assert(controller.sendStatuses[chat.key] == "Synthetic failure Nothing was marked as read.")
+    assert(key([.command, .control]) && keyboardSends == 4)
     controller.completeReply(chat, text: "Keyboard draft 🐢", outcome: .unknown)
     assert(readTargets.isEmpty)
-    assert(key([.command, .control]) && keyboardSends == 3) // Ambiguous sends cannot be repeated.
+    assert(key([.command, .control]) && keyboardSends == 4) // Ambiguous sends cannot be repeated.
     controller.unconfirmedTexts.removeAll()
     controller.updateComposer()
-    assert(key([.command, .control]) && keyboardSends == 4)
+    assert(key([.command, .control]) && keyboardSends == 5)
     controller.closeComposer() // Completion still targets the original chat.
     controller.completeReply(chat, text: "Keyboard draft 🐢", outcome: .accepted)
-    assert(readTargets == [chat.key])
+    assert(readTargets == [chat.key] && controller.sendStatuses[chat.key] == "Submitted to Telegram. Marking as read…")
+    controller.completeMarkRead(chat, outcome: .failed(WidgetReplyBridge.markReadNotRunning))
+    let halfDone = controller.sendStatuses[chat.key]!
+    assert(halfDone == "Submitted to Telegram. Not marked as read: " + WidgetReplyBridge.markReadNotRunning)
+    assert(!halfDone.lowercased().contains("resend") && !halfDone.contains("Draft"))
+    controller.replyChat = chat
+    controller.rebuild()
+    assert(keyboardWindow.makeFirstResponder(controller.replyField))
+    keyboardDraft()
+    assert(key([.command, .control]) && keyboardSends == 6)
+    controller.completeReply(chat, text: "Keyboard draft 🐢", outcome: .accepted)
+    controller.completeMarkRead(chat, outcome: .accepted)
+    assert(readTargets == [chat.key, chat.key] &&
+           controller.sendStatuses[chat.key] == "Submitted to Telegram. \(markReadAcceptedText).")
+    var crowded = fixture
+    crowded.chats[1].messageIDs = (0...100).map { "crowded-\($0)" }
+    controller.state = crowded
+    keyboardDraft()
+    assert(key([.command, .control]) && keyboardSends == 7)
+    controller.completeReply(chat, text: "Keyboard draft 🐢", outcome: .accepted)
+    assert(readTargets.count == 2 && controller.sendStatuses[chat.key] == "Submitted to Telegram. Not marked as read: " + markReadLimitText)
+    controller.state = fixture
+    controller.closeComposer()
+    controller.readAccepted.removeAll()
     keyboardWindow.contentView = nil
     keyboardWindow.close()
     print("PASS: native-window ⌘Enter sends only; ⌃⌘Enter marks original chat only after accepted send; failures, ambiguity, repeats and busy state never mark/read or resend")
+    print("PASS: ⌃⌘Enter sends only (with a note) for unlisted/resumed chats and over-100 chats; send and read outcomes are reported separately without suggesting a resend")
     for service in ["WhatsApp", "Telegram"] {
         let pipeline = MenuBar(root: root.appendingPathComponent("history").path, diagnosticPath: root.appendingPathComponent("test-state").path)
         let ui = pipeline.content
@@ -2415,8 +2740,8 @@ func selfTest() throws {
             ui.replyField.string = "Synthetic pipeline reply"
             ui.unconfirmedTexts.removeAll()
             ui.textDidChange(Notification(name: NSText.didChangeNotification))
-            ui.submitReply(markRead: markRead)
-            ui.submitReply(markRead: markRead) // Only the composer guards duplicates.
+            ui.submitReply(markRead ? .sendAndMarkRead : .send)
+            ui.submitReply(markRead ? .sendAndMarkRead : .send) // Only the composer guards duplicates.
             assert(entered.wait(timeout: .now() + 3) == .success, "Composer busy claim must not discard its own send")
             assert(ui.sending.contains(recipient.key) && reads == 0)
             ui.state = Snapshot(chats: [later]) // Send acknowledgement must not mark this new arrival read.
@@ -2434,6 +2759,43 @@ func selfTest() throws {
     print("PASS: real composer→MenuBar→async transport→completion pipeline dispatches exactly once on WhatsApp/Telegram; read follows accepted send only; errors and unknown sends preserve drafts")
     print("PASS: send-and-read includes messages arriving during composition, but excludes messages arriving after the shortcut, on both services")
     testWidgetPolls(root)
+    testMarkReadConfirmation()
+    let bridgeRoot = root.appendingPathComponent("read-bridge")
+    let bridgeCache = bridgeRoot.appendingPathComponent("history/Telegram_test/db.sqlite").path
+    func readFailure() -> String? {
+        if case .failed(let text) = WidgetReplyBridge.markRead(cachePath: bridgeCache, chatID: "c", messageIDs: ["m"]) { return text }
+        return nil
+    }
+    assert(readFailure() == WidgetReplyBridge.markReadNotRunning) // No bridge directory.
+    try FileManager.default.createDirectory(at: bridgeRoot.appendingPathComponent("widget-replies"), withIntermediateDirectories: true,
+                                            attributes: [.posixPermissions: 0o700])
+    try WidgetReplyBridge.writeRequest("2147483647 " + String(repeating: "a", count: 32),
+                                       path: bridgeRoot.appendingPathComponent("widget-replies/server").path)
+    assert(readFailure() == WidgetReplyBridge.markReadNotRunning) // Dead nchat.
+    if case .failed(let text) = WidgetReplyBridge.submit(cachePath: bridgeCache, chatID: "c", referenceID: "m", text: "hi") {
+        assert(text == "nchat is not running. Draft kept.") // Message wording unchanged for sends.
+    } else { assertionFailure("A dead bridge must not accept a message") }
+    do {
+        let pipeline = MenuBar(root: bridgeRoot.appendingPathComponent("history").path, diagnosticPath: bridgeRoot.appendingPathComponent("state").path)
+        let target = UnreadChat(id: "c", name: "Synthetic", service: "WhatsApp", count: 2, latest: 1, cachePath: bridgeCache, messageIDs: ["m1", "m2"])
+        let lock = NSLock()
+        var sent: [[String]] = []
+        pipeline.markReadTransport = { chat in
+            precondition(!Thread.isMainThread)
+            lock.lock(); sent.append(chat.messageIDs); lock.unlock()
+            return .accepted
+        }
+        pipeline.content.state = Snapshot(chats: [target])
+        pipeline.content.requestMarkRead(target)
+        pipeline.content.requestMarkRead(target) // Busy: ignored.
+        let deadline = Date().addingTimeInterval(3)
+        while pipeline.content.markingRead.contains(target.key) && Date() < deadline { RunLoop.current.run(until: Date().addingTimeInterval(0.01)) }
+        assert(sent == [["m1", "m2"]] && pipeline.content.readAccepted.contains(target.key))
+        var crowded = target; crowded.messageIDs = (0...100).map { "x\($0)" }
+        pipeline.markChatRead(crowded)
+        assert(sent.count == 1 && pipeline.content.readStatuses[target.key] == markReadLimitText)
+    }
+    print("PASS: mark-read bridge failures say \"\(WidgetReplyBridge.markReadNotRunning)\", not the composer's draft wording")
     if case .failed = WidgetReplyBridge.submit(cachePath: path, chatID: "test", referenceID: "id", text: " ") {} else {
         assertionFailure("Empty reply must not queue anything")
     }
@@ -2504,7 +2866,11 @@ func demoSnapshot(_ service: String = "both") -> Snapshot {
         UnreadChat(id: "sam", name: "Sam", service: "Telegram", count: 2, latest: now - 360_000, cachePath: "demo-tg"),
         UnreadChat(id: "alex", name: "Alex", service: "WhatsApp", count: 1, latest: now - 480_000, cachePath: "demo-wa")
     ]
-    return Snapshot(chats: chats.filter { service == "both" || $0.service == service })
+    return Snapshot(chats: chats.filter { service == "both" || $0.service == service }.map { chat in
+        var demo = chat
+        demo.messageIDs = (1...chat.count).map { "demo-\(chat.id)-\($0)" }
+        return demo
+    })
 }
 
 func demoMessages() -> [PreviewMessage] {
@@ -2593,6 +2959,17 @@ func renderUITests(_ directory: String) throws {
     info.canVote = true; info.canRetract = true; info.summary = ""; info.options = ["Yes", "No"]
     controller.polls[key] = WidgetPollState(info: info)
     try save("15-poll-results-unavailable")
+    controller.polls.removeAll()
+    controller.previews[chat.key] = demoMessages()
+    controller.rebuild()
+    controller.beginMarkRead(controller.document.subviews.compactMap { $0 as? ChatActionButton }.first { $0.title.hasPrefix("Mark ") }!)
+    try save("16-mark-read-confirm-telegram")
+    controller.confirmingRead.removeAll()
+    controller.readAccepted.insert(chat.key)
+    try save("17-mark-read-accepted")
+    controller.readAccepted.removeAll()
+    controller.state = Snapshot(chats: [chat], syncOffline: true)
+    try save("18-offline-expanded")
     print("Rendered actual native views: \(directory)")
 }
 
