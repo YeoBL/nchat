@@ -398,6 +398,54 @@ def row_runs(row, text, marks=(), current=None):
     return [(t, f) for t, f in runs]
 
 
+def find_matches(messages, lines, query):
+    """Search each message's unwrapped header, quote and text, so a phrase
+    split by wrapping still matches. Returns (first row of each match, marks),
+    where marks maps a row to (start, end, match number) spans in its text."""
+    if not query:
+        return [], {}
+    pattern = re.compile(re.escape(query), re.IGNORECASE)
+    sources = {}
+    for r, row in enumerate(lines):
+        if row.src:
+            sources.setdefault((row.msg, row.src), []).append(r)
+    found, marks = [], {}
+    for (msg, src), row_ids in sources.items():  # in row order
+        for match in pattern.finditer(messages[msg]['_src'][src]):
+            start, end = match.span()
+            first = None
+            for r in row_ids:
+                row = lines[r]
+                a, b = max(start, row.off), min(end, row.off + len(row.text) - row.pfx)
+                if a < b:
+                    marks.setdefault(r, []).append((row.pfx + a - row.off, row.pfx + b - row.off, len(found)))
+                    first = r if first is None else first
+            if first is not None:
+                found.append(first)
+    return found, marks
+
+
+def match_top(lines, messages, row, page):
+    """Scroll position for a match: its message's header (and date line)
+    at the top, unless the match would then fall below the screen."""
+    msg = lines[row].msg
+    start = messages[msg]['_start'] if msg is not None else row
+    top = start if row - start < page else row - 1
+    return max(0, min(top, len(lines) - page))
+
+
+def step_match(current, count, direction):
+    """(new index, wrapped) for n (+1, newer) or N (-1, older)."""
+    if current is None:
+        return (0, False) if direction > 0 else (count - 1, False)
+    new = (current + direction) % count
+    return new, (new < current) if direction > 0 else (new > current)
+
+
+def match_note(current, count, wrapped=False):
+    return 'Match %d/%d' % (current + 1, count) + (' · wrapped' if wrapped else '')
+
+
 def position_text(lines, top, page, total):
     """('Messages 25–31 of 31', '25–31/31') for the messages on screen."""
     seen = [r.msg for r in lines[top:top+page] if r.msg is not None and r.kind not in ('blank', 'date')]
@@ -532,8 +580,14 @@ def set_escdelay():
 MIN_COLUMNS, MIN_ROWS = 40, 10
 
 
-def footer_keys(back='Back'):
+def footer_keys(back='Back', searching=False):
     end = 'F1 Help · Esc/q ' + back
+    if searching:  # keep n/N for as long as possible while a search is active
+        return ['↑↓ Scroll · PgUp/PgDn Page · g/G Oldest/newest · / Find · n/N Next/prev · d Download · ' + end,
+                '↑↓ Scroll · / Find · n/N Next/prev · d Download · ' + end,
+                '/ Find · n/N Next/prev · ' + end,
+                'n/N Next/prev · ' + end,
+                end]
     return ['↑↓ Scroll · PgUp/PgDn Page · g/G Oldest/newest · / Find · n/N Next/prev · d Download · ' + end,
             '↑↓ Scroll · / Find · n/N Next/prev · d Download · ' + end,
             '↑↓ Scroll · / Find · d Download · ' + end,
@@ -541,10 +595,10 @@ def footer_keys(back='Back'):
             end]
 
 
-def footer_text(width, note='', back='Back'):
+def footer_text(width, note='', back='Back', searching=False):
     """Footer for `width` columns: keys shrink, but Help and Back always stay."""
     width = max(1, width - 1)
-    choices = footer_keys(back)
+    choices = footer_keys(back, searching)
     if not note:
         return next((keys for keys in choices if text_width(keys) <= width), choices[-1])
     for keys in choices:
@@ -603,7 +657,7 @@ def viewer(win, title, messages, sizes, back='Back'):
     lines, images = layout(messages, sizes, cols, rows, cell_ratio())
     top = max(0, len(lines) - max(1, rows-2))
     mode = 'read'  # or 'help' or 'find'
-    marks, current = {}, None
+    matches, marks, current = [], {}, None
     query, entered, note = '', '', ''
     dirty, shown, pending = True, False, []
     due = 0
@@ -645,6 +699,7 @@ def viewer(win, title, messages, sizes, back='Back'):
                     dirty = True
             if dirty:
                 lines, images = layout(messages, sizes, cols, rows, cell_ratio())
+                matches, marks = find_matches(messages, lines, query)
                 if reveal is not None:
                     top = max(0, min(messages[reveal]['_start'], len(lines)-page))
         if dirty:
@@ -653,6 +708,8 @@ def viewer(win, title, messages, sizes, back='Back'):
             win.erase()
             pending = []
             top = max(0, min(top, max(0, len(lines)-page)))
+            if current is not None and current >= len(matches):
+                current = None
             cursor = None
             if small:
                 put(win, 0, 'Enlarge terminal · Esc ' + back, curses.A_REVERSE)
@@ -682,7 +739,7 @@ def viewer(win, title, messages, sizes, back='Back'):
                         line += ' ' * (cols - 1 - text_width(line) - text_width(hint)) + hint
                     put(win, rows-1, line, curses.A_REVERSE)
                 else:
-                    put(win, rows-1, footer_text(cols, note, back), curses.A_REVERSE)
+                    put(win, rows-1, footer_text(cols, note, back, bool(query)), curses.A_REVERSE)
             with contextlib.suppress(curses.error):
                 curses.curs_set(1 if cursor is not None else 0)
                 if cursor is not None:
@@ -701,6 +758,7 @@ def viewer(win, title, messages, sizes, back='Back'):
         if key == curses.KEY_RESIZE:
             at_end = top+page >= len(lines)
             lines, images = layout(messages, sizes, *reversed(win.getmaxyx()), cell_ratio())
+            matches, marks = find_matches(messages, lines, query)
             if at_end:
                 top = max(0, len(lines)-max(1, win.getmaxyx()[0]-2))
             continue
@@ -721,8 +779,20 @@ def viewer(win, title, messages, sizes, back='Back'):
                 mode = 'read'
             if done != 'apply':
                 continue
-            mode, query = 'read', entered
-            key = 'n'
+            mode, query = 'read', entered.strip() and entered
+            matches, marks = find_matches(messages, lines, query)
+            if not query:
+                current = None  # an empty search clears the highlights
+                continue
+            if not matches:
+                current, note = None, 'No match: ' + query
+                continue
+            # Start from the newest match on screen or above it.
+            above = [n for n, r in enumerate(matches) if r < top + page]
+            current = above[-1] if above else 0
+            top = match_top(lines, messages, matches[current], page)
+            note = match_note(current, len(matches))
+            continue
         note = ''
         action = key_action(key)
         if key in HELP_KEYS_TOGGLE:
@@ -766,17 +836,18 @@ def viewer(win, title, messages, sizes, back='Back'):
                         if path:
                             sizes.update(dimensions([path]))
                     lines, images = layout(messages, sizes, cols, rows, cell_ratio())
+                    matches, marks = find_matches(messages, lines, query)
                 except (ValueError, OSError, sqlite3.Error) as error:
                     note = str(error)
         elif action == 'find':
-            mode, entered = 'find', query
-        if key in ('n', 'N') and query:
-            matches = [i for i, line in enumerate(lines) if query.casefold() in line.text.casefold()]
-            candidates = [i for i in matches if (i > top if key == 'n' else i < top)]
-            if matches:
-                top = (candidates[0] if candidates else matches[0]) if key == 'n' else (candidates[-1] if candidates else matches[-1])
-            else:
+            mode, entered = 'find', query  # the last search is filled in
+        elif action in ('next', 'previous') and query:
+            if not matches:
                 note = 'No match: ' + query
+            else:
+                current, wrapped = step_match(current, len(matches), 1 if action == 'next' else -1)
+                top = match_top(lines, messages, matches[current], page)
+                note = match_note(current, len(matches), wrapped)
 
 
 def open_cache(database):
@@ -1127,6 +1198,13 @@ def footer_self_test():
     long_note = footer_text(40, 'Start the updated nchat with the same configuration directory')
     assert long_note.endswith('…  F1 Help · Esc/q Back') and text_width(long_note) == 39
     assert footer_text(60, back='Quit').endswith('Esc/q Quit')
+    text = footer_text(60, 'Match 1/2 · wrapped', searching=True)
+    assert text.startswith('Match 1/2 · wrapped  ') and text.endswith('  n/N Next/prev · F1 Help · Esc/q Back')
+    assert text_width(text) == 59
+    assert footer_text(100, 'Match 3/12', searching=True).endswith('/ Find · n/N Next/prev · d Download · F1 Help · Esc/q Back')
+    for width in range(MIN_COLUMNS, 220):
+        text = footer_text(width, 'Match 10/12 · wrapped', searching=True)
+        assert text_width(text) <= width - 1 and text.endswith('F1 Help · Esc/q Back'), (width, text)
     for width in (MIN_COLUMNS, 60, 100, 216):
         lines = help_lines(width)
         assert all(text_width(line) <= width - 1 for line in lines), width
@@ -1193,6 +1271,49 @@ def reading_self_test():
     assert title_text('Group', 'Telegram', 60, ('Messages 25–31 of 31', '25–31/31')).endswith('receipts      25–31/31')
     assert title_text('Sample Group Alpha', 'WhatsApp …1234', 60, ('Messages 25–31 of 31', '25–31/31')) == \
         'Sample Group Alpha · WhatsApp …1234 — Preview' + ' ' * 6 + '25–31/31'
+
+
+def search_self_test():
+    day = int(datetime(2026, 12, 26, 9, 5).timestamp() * 1000)
+    chat = [dict(sender='Sender One', timeSent=day, text='A wrapping boundary test sits here'),
+            dict(sender='Sender Two', timeSent=day + 60000, quote='quoted boundary', text='nothing'),
+            dict(sender='Boundary Fan', timeSent=day + 120000, text='Last BOUNDARY')]
+    # At 20 columns "wrapping boundary test" is split over two rows.
+    lines, _ = layout(chat, {}, 22, 24, 0.5)
+    texts = [row.text for row in lines]
+    assert texts[2:4] == ['A wrapping boundary', 'test sits here'], texts
+    found, marks = find_matches(chat, lines, 'boundary test')
+    assert found == [2], found
+    assert marks[2] == [(11, 19, 0)] and marks[3] == [(0, 4, 0)], marks
+    found, marks = find_matches(chat, lines, 'boundary')
+    # Body, quote (after its '  > ' prefix), sender name and a different case all match.
+    assert len(found) == 4 and found == sorted(found)
+    quote_row = found[1]
+    assert lines[quote_row].text == '  > quoted boundary' and marks[quote_row] == [(11, 19, 1)]
+    assert lines[found[2]].kind == 'header' and marks[found[2]] == [(7, 15, 2)]
+    assert lines[found[3]].text == 'Last BOUNDARY'
+    runs = row_runs(lines[2], lines[2].text, marks[2], current=0)
+    assert ('boundary', frozenset({'match', 'current'})) in runs and ('A wrapping ', frozenset()) in runs
+    runs = row_runs(lines[quote_row], lines[quote_row].text, marks[quote_row], current=0)
+    assert ('boundary', frozenset({'match'})) in runs and ('  > quoted ', frozenset({'dim'})) in runs
+    header = found[2]
+    runs = row_runs(lines[header], lines[header].text, marks[header], current=2)
+    assert runs[-2:] == [('Boundary', frozenset({'bold', 'match', 'current'})), (' Fan', frozenset({'bold'}))], runs
+    assert find_matches(chat, lines, '') == ([], {}) and find_matches(chat, lines, 'zzz') == ([], {})
+    assert find_matches(chat, lines, 'a.b') == ([], {})  # literal text, not a pattern
+    # A match keeps its message's header (and date line) on screen.
+    assert match_top(lines, chat, 3, 5) == chat[0]['_start'] == 0
+    long_chat = [dict(sender='S', timeSent=day, text='\n'.join(['line %d' % n for n in range(30)] + ['needle'] +
+                                                                ['more %d' % n for n in range(30)]))]
+    lines, _ = layout(long_chat, {}, 40, 24, 0.5)
+    row = find_matches(long_chat, lines, 'needle')[0][0]
+    assert match_top(lines, long_chat, row, 10) == row - 1
+    assert match_top(lines, long_chat, 3, 10) == 0
+    # n/N step through matches and report wrapping.
+    assert step_match(None, 3, 1) == (0, False) and step_match(None, 3, -1) == (2, False)
+    assert step_match(0, 3, 1) == (1, False) and step_match(2, 3, 1) == (0, True)
+    assert step_match(1, 3, -1) == (0, False) and step_match(0, 3, -1) == (2, True)
+    assert match_note(2, 12) == 'Match 3/12' and match_note(0, 12, True) == 'Match 1/12 · wrapped'
 
 
 def self_test():
@@ -1342,6 +1463,7 @@ def self_test():
     labels_self_test()
     footer_self_test()
     reading_self_test()
+    search_self_test()
     print('nchat-peek self-test passed (synthetic data only; view-once cached/uncached/legacy previews and downloads hidden)')
 
 
