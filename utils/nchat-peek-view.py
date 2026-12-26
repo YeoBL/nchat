@@ -43,7 +43,7 @@ def find_helper(name, environ_name=None):
 
 THUMBNAILS = find_helper('nchat-thumbnails', 'NCHAT_THUMBNAILS')
 IMAGES = {'.jpg', '.jpeg', '.png', '.gif', '.webp', '.heic', '.avif', '.bmp', '.tif', '.tiff'}
-DOWNLOAD_QUEUE = config_root() / 'peek-downloads'
+DOWNLOAD_QUEUE = None  # Set from the chosen config directory in main().
 libc = ctypes.CDLL(None)
 libc.wcwidth.argtypes = [ctypes.c_wchar]
 libc.wcwidth.restype = ctypes.c_int
@@ -145,7 +145,7 @@ def refresh_attachment(message):
 def queue_download(message, queue=None):
     if message_is_view_once(message):
         raise ValueError('View-once media is hidden. Press Ctrl+V in nchat to view.')
-    queue = DOWNLOAD_QUEUE if queue is None else Path(queue)
+    queue = Path(queue or DOWNLOAD_QUEUE or config_root() / 'peek-downloads')
     for key in ('database', 'profileId', 'chatId', 'msgId'):
         if not message.get(key):
             raise ValueError('Reopen nchat-peek to enable downloads for this transcript.')
@@ -278,7 +278,29 @@ def put(win, y, text, attr=0):
         pass  # A resize may arrive between getmaxyx and addstr.
 
 
+# Viewer keys. Enter deliberately does nothing: in the picker it opens a chat,
+# so it must not also scroll here. Ctrl-C is handled as KeyboardInterrupt.
+def key_action(key):
+    if key in ('q', '\x1b'):
+        return 'back'
+    if key == '\x03':
+        return 'quit'
+    return {curses.KEY_UP: 'up', 'k': 'up', curses.KEY_DOWN: 'down', 'j': 'down',
+            curses.KEY_PPAGE: 'page-up', 'b': 'page-up', curses.KEY_NPAGE: 'page-down', ' ': 'page-down',
+            'g': 'oldest', curses.KEY_HOME: 'oldest',
+            'G': 'newest', curses.KEY_END: 'newest', curses.KEY_F9: 'newest',
+            'd': 'download', '/': 'find', 'n': 'next', 'N': 'previous'}.get(key)
+
+
+def set_escdelay():
+    # Esc goes back, so it must not wait ncurses' default second for a sequence.
+    if hasattr(curses, 'set_escdelay') and 'ESCDELAY' not in os.environ:
+        with contextlib.suppress(curses.error):
+            curses.set_escdelay(50)
+
+
 def viewer(win, title, messages, sizes):
+    set_escdelay()
     curses.curs_set(0)
     curses.start_color()
     curses.init_pair(1, curses.COLOR_WHITE, curses.COLOR_BLACK)
@@ -356,28 +378,32 @@ def viewer(win, title, messages, sizes):
         except curses.error:
             continue
         note = ''
-        if key in ('q', '\x03', '\x1b'):
-            for request, _ in downloads.values():
-                request.unlink(missing_ok=True)
+        action = key_action(key)
+        if action == 'quit':
+            raise KeyboardInterrupt
+        if action == 'back':
+            # Requests already queued stay with nchat, which finishes them in
+            # the background; the next preview of this chat shows the image.
+            # The "Downloading" notes belong to this view and end with it.
             return
         if key == curses.KEY_RESIZE:
             at_end = top+page >= len(lines)
             lines, images = layout(messages, sizes, *reversed(win.getmaxyx()), cell_ratio())
             if at_end:
                 top = max(0, len(lines)-max(1, win.getmaxyx()[0]-2))
-        elif key in (curses.KEY_UP, 'k'):
+        elif action == 'up':
             top -= 1
-        elif key in (curses.KEY_DOWN, 'j', '\n'):
+        elif action == 'down':
             top += 1
-        elif key in (curses.KEY_PPAGE, 'b'):
+        elif action == 'page-up':
             top -= page
-        elif key in (curses.KEY_NPAGE, ' '):
+        elif action == 'page-down':
             top += page
-        elif key in ('g', curses.KEY_HOME):
+        elif action == 'oldest':
             top = 0
-        elif key in ('G', curses.KEY_END):
+        elif action == 'newest':
             top = len(lines)-page
-        elif key == 'd':
+        elif action == 'download':
             candidates = [(i,m) for i,m in enumerate(messages) if i not in downloads
                           and not message_is_view_once(m)
                           and is_image_reference(m.get('fileInfo','')) and not cached_file(m['fileInfo'])
@@ -400,7 +426,7 @@ def viewer(win, title, messages, sizes):
                     lines, images = layout(messages, sizes, cols, rows, cell_ratio())
                 except (ValueError, OSError, sqlite3.Error) as error:
                     note = str(error)
-        elif key == '/':
+        elif action == 'find':
             render_images([])
             entered = ''
             while True:
@@ -553,7 +579,28 @@ def read_messages(chat, root):
     return messages
 
 
-def pick_chat(root, query):
+FZF_FIELDS = ['--delimiter=\t', '--with-nth=2..', '--no-sort']
+
+
+def chat_key(chat):
+    return (chat['database'], chat['chatId'])
+
+
+def picker_position(listing, query, index):
+    """1-based row of listing[index] in fzf's filtered list, or None."""
+    if not query:
+        return index + 1
+    result = subprocess.run(['fzf', '--filter='+query, *FZF_FIELDS], input='\n'.join(listing),
+                            text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False)
+    wanted = str(index)+'\t'
+    for row, line in enumerate(result.stdout.splitlines(), 1):
+        if line.startswith(wanted):
+            return row
+    return None
+
+
+def pick_chat(root, query, last=None):
+    """Return (chat, query) for the chosen chat, or None when the user leaves."""
     if not shutil.which('fzf'):
         raise ValueError('Install fzf to choose a cached conversation.')
     chats = read_chats(root)
@@ -564,16 +611,100 @@ def pick_chat(root, query):
         name = clean(chat['name']).replace('\t',' ').replace('\n',' ')
         date = local_time(chat['timeSent'],'%Y-%m-%d %H:%M:%S') if chat['timeSent'] else 'No cached messages'
         listing.append(str(index)+'\t'+chat['service']+'\t'+name+'\t'+date)
-    result = subprocess.run(
-        ['fzf','--height=85%','--reverse','--border','--no-sort',
-         '--delimiter=\t','--with-nth=2,3,4','--prompt=Chat > ',
-         '--header=Type to search  |  Enter: read  |  Esc: cancel','--query='+query],
-        input='\n'.join(listing),text=True,stdout=subprocess.PIPE)
+    command = ['fzf','--height=85%','--reverse','--border',*FZF_FIELDS,'--prompt=Chat > ',
+               '--header=Type to search  |  Enter: read  |  Esc: cancel','--query='+query,
+               '--print-query','--bind=enter:accept-non-empty']
+    # Coming back from a chat: put the cursor on it again under the same query.
+    previous = next((i for i, chat in enumerate(chats) if chat_key(chat) == last), None)
+    position = picker_position(listing, query, previous) if previous is not None else None
+    if position:
+        command.append('--bind=load:pos(%d)' % position)
+    if last is not None:
+        # fzf draws inline, so wipe the chat that was just closed.
+        print('\033[H\033[2J', end='', flush=True)
+    result = subprocess.run(command, input='\n'.join(listing), text=True, stdout=subprocess.PIPE)
     if result.returncode in (1,130):
         return None
     if result.returncode:
         raise ValueError('The conversation picker failed.')
-    return chats[int(result.stdout.split('\t',1)[0])]
+    typed, _, chosen = result.stdout.partition('\n')
+    return chats[int(chosen.split('\t',1)[0])], typed
+
+
+def browse(root, query, pick=pick_chat, view=None):
+    """Picker and viewer round trip: leaving a chat returns to the picker."""
+    view = view or view_chat
+    last = None
+    while True:
+        chosen = pick(root, query, last)
+        if chosen is None:
+            return
+        chat, query = chosen
+        last = chat_key(chat)
+        view(chat, root)
+
+
+def clear_images():
+    # The viewer shares the terminal image store with nchat. Invalidate
+    # retained placements after clearing it so fzf and nchat start clean.
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        render_images([])
+    clear_helper = find_helper('nchat-image-clear')
+    if clear_helper:
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            subprocess.run([clear_helper], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           timeout=2, check=False)
+
+
+def show(title, messages):
+    paths = [path for m in messages if (path := inline_image_path(m))]
+    if paths:
+        print('Loading cached images…', flush=True)
+    sizes = dimensions(paths)
+    try:
+        curses.wrapper(viewer, title, messages, sizes)
+    finally:
+        clear_images()
+
+
+def view_chat(chat, root):
+    show(clean(chat['name'])+' ('+chat['service']+') — cached copy, read-only', read_messages(chat, root))
+
+
+def round_trip_self_test():
+    # Viewer keys: Esc and q go back, Enter is inert, F9 jumps to the newest message.
+    assert key_action('q') == key_action('\x1b') == 'back'
+    assert key_action('\x03') == 'quit'
+    assert key_action('\n') is None and key_action(curses.KEY_ENTER) is None
+    assert key_action(curses.KEY_F9) == key_action('G') == key_action(curses.KEY_END) == 'newest'
+    assert key_action(' ') == 'page-down' and key_action('b') == 'page-up'
+    assert key_action('j') == key_action(curses.KEY_DOWN) == 'down'
+    # The loop returns to the picker with the last query and the chat just viewed.
+    chat_a = {'database':'/a','chatId':'1','name':'A','service':'WhatsApp'}
+    chat_b = {'database':'/b','chatId':'1','name':'B','service':'Telegram'}
+    picks, views = [], []
+    answers = iter([(chat_a,'sam'), (chat_b,'sample b'), None])
+    browse('root', 'initial', pick=lambda root, query, last: picks.append((query, last)) or next(answers),
+           view=lambda chat, root: views.append(chat['name']))
+    assert picks == [('initial',None), ('sam',('/a','1')), ('sample b',('/b','1'))]
+    assert views == ['A', 'B']
+    # Ctrl-C in a viewer ends the whole program, not just the chat.
+    picks.clear()
+    def interrupted(chat, root):
+        raise KeyboardInterrupt
+    try:
+        browse('root', '', pick=lambda root, query, last: picks.append(query) or (chat_a, 'x'), view=interrupted)
+    except KeyboardInterrupt:
+        pass
+    else:
+        raise AssertionError('Ctrl-C must leave nchat-peek')
+    assert picks == ['']
+    listing = ['0\tWhatsApp\tSample alpha\t2026', '1\tTelegram\tSample beta\t2026',
+               '2\tWhatsApp\tSample alpha two\t2026']
+    assert picker_position(listing, '', 1) == 2
+    if shutil.which('fzf'):
+        assert picker_position(listing, 'alpha', 2) == 2
+        assert picker_position(listing, 'alpha', 1) is None
 
 
 def self_test():
@@ -714,6 +845,7 @@ def self_test():
             assert 'private' in str(error)
         else:
             raise AssertionError('An unprotected queue must be rejected')
+    round_trip_self_test()
     print('nchat-peek self-test passed (synthetic data only; view-once cached/uncached/legacy previews and downloads hidden)')
 
 
@@ -732,34 +864,16 @@ def main():
     root = config_root(args.config_dir)
     DOWNLOAD_QUEUE = root / 'peek-downloads'
     if args.pick:
-        chat = pick_chat(root,' '.join(args.inputs))
-        if chat is None:
-            return
-        title = clean(chat['name'])+' ('+chat['service']+') — cached copy, read-only'
-        messages = read_messages(chat,root)
-    else:
-        if len(args.inputs) != 1:
-            parser.error('provide a transcript or use --pick')
-        with open(args.inputs[0]) as f:
-            title = clean(next(f).strip())
-            next(f)  # previous pager instructions
-            next(f)  # blank line
-            messages = [json.loads(line) for line in f if line.strip()]
-    print('Loading cached images…', flush=True)
-    sizes = dimensions([path for m in messages if (path := inline_image_path(m))])
-    try:
-        curses.wrapper(viewer, title, messages, sizes)
-    finally:
-        render_images([])
-        # This viewer shares the terminal image store with nchat. Invalidate
-        # retained placements after clearing it so returning to nchat reloads them.
-        clear_helper = shutil.which('nchat-image-clear')
-        if clear_helper:
-            try:
-                subprocess.run([clear_helper], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                               timeout=2, check=False)
-            except (OSError, subprocess.SubprocessError):
-                pass
+        browse(root, ' '.join(args.inputs))
+        return
+    if len(args.inputs) != 1:
+        parser.error('provide a transcript or use --pick')
+    with open(args.inputs[0]) as f:
+        title = clean(next(f).strip())
+        next(f)  # previous pager instructions
+        next(f)  # blank line
+        messages = [json.loads(line) for line in f if line.strip()]
+    show(title, messages)
 
 
 if __name__ == '__main__':
