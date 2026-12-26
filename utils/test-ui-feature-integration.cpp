@@ -254,6 +254,77 @@ void Type(UiModel& model, const std::wstring& text)
 {
   for (const auto c : text) model.KeyHandler(c);
 }
+
+void TestPresencePollCounts()
+{
+  struct PresenceProtocol : FakeProtocol
+  {
+    bool HasFeature(ProtocolFeature feature) const override
+    {
+      return feature == FeatureBackgroundPresencePoll ||
+        (feature == FeaturePresenceRequiresOnline && profile == "WhatsAppMd_poll_count");
+    }
+  };
+
+  UiConfig::SetNum("presence_poll_enabled", 1);
+  UiConfig::SetNum("presence_poll_count", 1);
+  UiModel::Impl impl(nullptr);
+  const std::string telegram = "Telegram_poll_count", whatsapp = "WhatsAppMd_poll_count";
+  const std::string other = "Other_poll_count";
+  for (const auto& profile : {telegram, whatsapp, other})
+  {
+    auto protocol = std::make_shared<PresenceProtocol>();
+    protocol->profile = profile;
+    impl.m_Protocols[profile] = protocol;
+    impl.m_ChatInfos[profile]["recent"].lastMessageTime = 30;
+    impl.m_ChatInfos[profile]["older"].lastMessageTime = 20;
+  }
+  const std::string counterpart = "15550000001@s.whatsapp.net";
+  impl.m_ChatInfos[whatsapp][counterpart].lastMessageTime = 10;
+  impl.m_ContactInfos[telegram]["recent"].phone = "15550000001";
+
+  auto checkTracked = [&](size_t tg, size_t wa, size_t otherCount) {
+    impl.m_NextPresenceSelectionMs = 0;
+    impl.ProcessPresencePoll();
+    const auto& tracked = impl.m_PresencePoller.m_Tracked;
+    assert(tracked.at(telegram).size() == tg);
+    assert(tracked.at(whatsapp).size() == wa);
+    assert(tracked.at(other).size() == otherCount);
+  };
+  checkTracked(1, 2, 1); // Missing overrides inherit 1, and the phone match adds a WhatsApp contact.
+  assert(impl.m_PresencePoller.m_Tracked.at(whatsapp).count(counterpart) == 1);
+
+  UiConfig::SetNum("presence_poll_count_telegram", 2);
+  UiConfig::SetNum("presence_poll_count_whatsapp", 2);
+  checkTracked(2, 3, 1); // Both overrides apply before matching. Other protocols still inherit 1.
+
+  UiConfig::SetNum("presence_poll_count_whatsapp", 0);
+  checkTracked(2, 0, 1); // A phone match cannot add a contact to a disabled service.
+  impl.SetStatusOnline(whatsapp, true);
+  auto announce = std::make_shared<SetStatusNotify>(whatsapp);
+  announce->success = true;
+  announce->isOnline = true;
+  impl.MessageHandler(announce);
+  auto& refreshes = impl.m_PresencePoller.m_RefreshSubscriptions;
+  assert(refreshes.empty());
+
+  UiConfig::SetNum("presence_poll_count", 0);
+  UiConfig::SetNum("presence_poll_count_whatsapp", -1);
+  UiConfig::SetNum("presence_poll_count_telegram", 200);
+  checkTracked(2, 0, 0);
+
+  UiConfig::SetNum("presence_poll_count_telegram", -1);
+  UiConfig::SetNum("presence_poll_count_whatsapp", 1);
+  checkTracked(0, 1, 0);
+  impl.MessageHandler(announce);
+  assert(refreshes.erase(whatsapp) == 1);
+
+  UiConfig::SetNum("presence_poll_count_whatsapp", -1);
+  checkTracked(0, 0, 0);
+  UiConfig::SetNum("presence_poll_count", 50);
+  UiConfig::SetNum("presence_poll_enabled", 0);
+  std::cout << "PASS: per-service presence limits, fallback, matched contacts and subscription refresh\n";
+}
 }
 
 UiController::UiController() {}
@@ -891,6 +962,7 @@ int main()
     model.Cleanup();
     std::cout << "PASS: Ctrl+V explains phone-only WhatsApp View Once without a provider request and preserves explicit open for delivered media\n";
   }
+  TestPresencePollCounts();
   UiKeyConfig::Cleanup();
   UiColorConfig::Cleanup();
   endwin();

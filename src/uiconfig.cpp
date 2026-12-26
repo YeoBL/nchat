@@ -65,6 +65,8 @@ void UiConfig::Init()
     { "pinned_indicator", "\xe2\x9a\xb2" },
     { "presence_keep_available", "1" },
     { "presence_poll_count", "50" },
+    { "presence_poll_count_telegram", "-1" },
+    { "presence_poll_count_whatsapp", "-1" },
     { "presence_poll_enabled", "1" },
     { "presence_poll_fast_interval", "5" },
     { "presence_poll_heartbeat_sec", "300" },

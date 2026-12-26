@@ -105,7 +105,7 @@ private:
     void ProcessTimers();
     void RefreshPresenceAvailability(int64_t p_SteadyMs);
     void ProcessPresencePoll();
-    void SelectPresenceContacts(size_t p_Count);
+    void SelectPresenceContacts();
 
     std::string GetLastMessageId(const std::string& p_ProfileId, const std::string& p_ChatId,
                                  bool p_SkipMembership = false);
