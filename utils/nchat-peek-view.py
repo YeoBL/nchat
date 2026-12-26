@@ -8,6 +8,7 @@ import ctypes
 import fcntl
 import json
 import os
+import re
 from pathlib import Path
 import secrets
 import shutil
@@ -269,9 +270,40 @@ def cell_ratio():
     return 0.5
 
 
+def text_width(text):
+    return sum(cell_width(c) for c in text)
+
+
+def clip(text, width, ellipsis=''):
+    """Cut text to at most `width` cells, ending with `ellipsis` when cut."""
+    if text_width(text) <= width:
+        return text
+    room, out, size = width - text_width(ellipsis), '', 0
+    for c in text:
+        if size + cell_width(c) > room:
+            break
+        out += c
+        size += cell_width(c)
+    return out + ellipsis if room >= 0 else ''
+
+
+READ_ONLY = 'Preview · no read receipts'
+
+
+def title_text(name, service, width, position=''):
+    """Viewer title: '<chat> · <Service> — Preview · no read receipts'."""
+    width = max(1, width - 1)
+    base = name + (' · ' + service if service else '')
+    for tail, pos in ((' — ' + READ_ONLY, position), (' — ' + READ_ONLY, ''), (' — Preview', '')):
+        left = base + tail
+        if text_width(left) + (2 + text_width(pos) if pos else 0) <= width:
+            return left + (' ' * (width - text_width(left) - text_width(pos)) + pos if pos else '')
+    return clip(base, width - len(' — Preview'), '…') + ' — Preview'
+
+
 def put(win, y, text, attr=0):
     # Leave the final column unused to prevent physical terminal autowrap.
-    clipped = wrap(text, max(1, win.getmaxyx()[1]-1))[0]
+    clipped = clip(text, max(1, win.getmaxyx()[1]-1))
     try:
         win.addstr(y, 0, clipped, attr)
     except curses.error:
@@ -356,7 +388,7 @@ def viewer(win, title, messages, sizes):
             render_images([])
             shown = False
             win.erase()
-            put(win, 0, title, curses.A_REVERSE)
+            put(win, 0, title_text(*title, cols), curses.A_REVERSE)
             pending = []
             top = max(0, min(top, max(0, len(lines)-page)))
             for y, line in enumerate(lines[top:top+page], 1):
@@ -515,6 +547,28 @@ def local_time(milliseconds, fmt):
         return 'Unknown time'
 
 
+SERVICE_NAMES = {'WhatsAppMd': 'WhatsApp', 'WhatsApp': 'WhatsApp', 'Telegram': 'Telegram', 'Signal': 'Signal'}
+
+
+def service_labels(profiles):
+    """Readable service per profile, plus a short account label when one
+    service has several accounts (the profile suffix, or its last 4 digits)."""
+    names = {p: SERVICE_NAMES.get(p.split('_', 1)[0], p.split('_', 1)[0]) for p in profiles}
+    labels = {}
+    for profile, name in names.items():
+        if sum(other == name for other in names.values()) < 2:
+            labels[profile] = name
+            continue
+        suffix = profile.split('_', 1)[1] if '_' in profile else profile
+        digits = re.sub(r'\D', '', suffix)
+        short = '…' + digits[-4:] if re.fullmatch(r'\+?[\d ]{5,}', suffix) else clip(suffix, 12, '…')
+        labels[profile] = name + ' ' + short
+    clashes = [profile for profile, label in labels.items() if list(labels.values()).count(label) > 1]
+    for profile in clashes:
+        labels[profile] = names[profile] + ' ' + profile.split('_', 1)[-1]
+    return labels
+
+
 def read_chats(root):
     chats = []
     for database in sorted((root / 'history').glob('*/db.sqlite')):
@@ -539,10 +593,13 @@ def read_chats(root):
                 """)
                 for row in rows:
                     chats.append(dict(database=str(database.resolve()),profileId=profile,
-                                      service=profile.split('_',1)[0],chatId=row['id'],
+                                      chatId=row['id'],
                                       name=row['name'],timeSent=int(row['timeSent'] or 0)))
         except sqlite3.Error as error:
             print('Could not read a conversation cache: '+str(error),file=sys.stderr)
+    labels = service_labels({chat['profileId'] for chat in chats})
+    for chat in chats:
+        chat['service'] = labels[chat['profileId']]
     return sorted(chats,key=lambda chat: chat['timeSent'],reverse=True)
 
 
@@ -599,6 +656,37 @@ def picker_position(listing, query, index):
     return None
 
 
+def picker_header(columns):
+    keys = 'Type to search · Enter Open · Esc Quit'
+    if text_width(keys + ' · ' + READ_ONLY) <= columns - 6:
+        return keys + ' · Preview, no read receipts'
+    return 'Enter Open · Esc Quit\n' + READ_ONLY
+
+
+def list_date(milliseconds, now=None):
+    if not milliseconds:
+        return 'No messages'
+    try:
+        when = datetime.fromtimestamp(int(milliseconds)/1000)
+    except (OSError, OverflowError, TypeError, ValueError):
+        return 'Unknown'
+    now = now or datetime.now()
+    if when.year == now.year:
+        return '%2d %s' % (when.day, when.strftime('%b %H:%M'))
+    return '%2d %s' % (when.day, when.strftime('%b %Y'))
+
+
+def picker_rows(chats, now=None):
+    # Service and date first, padded, so a long name never hides the date.
+    width = max([text_width(chat['service']) for chat in chats] + [1])
+    rows = []
+    for index, chat in enumerate(chats):
+        name = clean(str(chat['name']).replace('\t',' ').replace('\n',' '))
+        service = chat['service'] + ' ' * (width - text_width(chat['service']))
+        rows.append(str(index)+'\t'+service+'  '+'%-12s' % list_date(chat['timeSent'], now)+'  '+name)
+    return rows
+
+
 def pick_chat(root, query, last=None):
     """Return (chat, query) for the chosen chat, or None when the user leaves."""
     if not shutil.which('fzf'):
@@ -606,13 +694,10 @@ def pick_chat(root, query, last=None):
     chats = read_chats(root)
     if not chats:
         raise ValueError('No cached nchat conversations found in '+str(root))
-    listing = []
-    for index, chat in enumerate(chats):
-        name = clean(chat['name']).replace('\t',' ').replace('\n',' ')
-        date = local_time(chat['timeSent'],'%Y-%m-%d %H:%M:%S') if chat['timeSent'] else 'No cached messages'
-        listing.append(str(index)+'\t'+chat['service']+'\t'+name+'\t'+date)
-    command = ['fzf','--height=85%','--reverse','--border',*FZF_FIELDS,'--prompt=Chat > ',
-               '--header=Type to search  |  Enter: read  |  Esc: cancel','--query='+query,
+    listing = picker_rows(chats)
+    command = ['fzf','--height=85%','--reverse','--border','--border-label= nchat-peek ',*FZF_FIELDS,
+               '--prompt=Chat > ','--header='+picker_header(shutil.get_terminal_size().columns),
+               '--query='+query,
                '--print-query','--bind=enter:accept-non-empty']
     # Coming back from a chat: put the cursor on it again under the same query.
     previous = next((i for i, chat in enumerate(chats) if chat_key(chat) == last), None)
@@ -668,7 +753,7 @@ def show(title, messages):
 
 
 def view_chat(chat, root):
-    show(clean(chat['name'])+' ('+chat['service']+') — cached copy, read-only', read_messages(chat, root))
+    show((clean(chat['name']), chat['service']), read_messages(chat, root))
 
 
 def round_trip_self_test():
@@ -705,6 +790,34 @@ def round_trip_self_test():
     if shutil.which('fzf'):
         assert picker_position(listing, 'alpha', 2) == 2
         assert picker_position(listing, 'alpha', 1) is None
+
+
+def labels_self_test():
+    assert service_labels(['WhatsAppMd_+6590001234', 'Telegram_+447000111222']) == {
+        'WhatsAppMd_+6590001234': 'WhatsApp', 'Telegram_+447000111222': 'Telegram'}
+    assert service_labels(['WhatsAppMd_+6590001234', 'WhatsAppMd_+6590005678', 'Telegram_x']) == {
+        'WhatsAppMd_+6590001234': 'WhatsApp …1234', 'WhatsAppMd_+6590005678': 'WhatsApp …5678',
+        'Telegram_x': 'Telegram'}
+    # Same last digits: fall back to the whole suffix.
+    assert set(service_labels(['Telegram_+4411112222', 'Telegram_+6511112222']).values()) == {
+        'Telegram +4411112222', 'Telegram +6511112222'}
+    assert service_labels(['Telegram_work', 'Telegram_home'])['Telegram_work'] == 'Telegram work'
+    assert title_text('Sample group', 'WhatsApp', 80) == 'Sample group · WhatsApp — Preview · no read receipts'
+    wide = title_text('Sample group', 'WhatsApp', 100, 'Messages 2–9 of 9')
+    assert wide.startswith('Sample group · WhatsApp — Preview · no read receipts ') and wide.endswith('Messages 2–9 of 9')
+    assert text_width(wide) == 99
+    assert title_text('Sample group', 'WhatsApp', 40) == 'Sample group · WhatsApp — Preview'
+    narrow = title_text('A very long synthetic group name here', 'WhatsApp', 40)
+    assert narrow.endswith('… — Preview') and text_width(narrow) <= 39
+    assert picker_header(100) == 'Type to search · Enter Open · Esc Quit · Preview, no read receipts'
+    assert picker_header(60) == 'Enter Open · Esc Quit\nPreview · no read receipts'
+    now = datetime(2026, 12, 27, 12)
+    rows = picker_rows([{'service':'WhatsApp …1234','name':'Group\tname','timeSent':
+                         int(datetime(2026, 12, 7, 9, 5).timestamp()*1000)},
+                        {'service':'Telegram','name':'Old','timeSent':int(datetime(2025, 3, 1).timestamp()*1000)},
+                        {'service':'Telegram','name':'Empty','timeSent':0}], now)
+    assert rows == ['0\tWhatsApp …1234   7 Dec 09:05  Group name', '1\tTelegram         1 Mar 2025   Old',
+                    '2\tTelegram        No messages   Empty']
 
 
 def self_test():
@@ -758,6 +871,7 @@ def self_test():
             """)
         chats = read_chats(root)
         assert [chat['chatId'] for chat in chats] == ['chat', 'history-only', 'indexed-empty']
+        assert chats[0]['service'] == 'WhatsApp'
         assert chats[0]['name'] == 'Sample group'
         assert chats[1]['name'] == 'Sample direct chat'
         assert 'Cached direct message' in read_messages(chats[1],root)[0]['text']
@@ -846,17 +960,21 @@ def self_test():
         else:
             raise AssertionError('An unprotected queue must be rejected')
     round_trip_self_test()
+    labels_self_test()
     print('nchat-peek self-test passed (synthetic data only; view-once cached/uncached/legacy previews and downloads hidden)')
 
 
 def main():
     global DOWNLOAD_QUEUE
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        prog='nchat-peek', usage='nchat-peek [--config-dir DIR] [search words]',
+        description='Preview cached nchat chats without opening them or sending read receipts. '
+                    'Pick a chat, read it, and press Esc or q to go back to the list.')
     parser.add_argument('--config-dir','--config','--confdir','-d',dest='config_dir',
                         help='nchat config directory (default: NCHAT_CONFIG_DIR, legacy ~/.nchat, or XDG_CONFIG_HOME/nchat)')
-    parser.add_argument('--pick',action='store_true',help='choose a conversation with fzf')
+    parser.add_argument('--pick',action='store_true',help=argparse.SUPPRESS)  # set by the nchat-peek wrapper
     parser.add_argument('--self-test',action='store_true',help='test synthetic data without opening your cache')
-    parser.add_argument('inputs',nargs='*',help='chat search words, or an existing transcript')
+    parser.add_argument('inputs',nargs='*',metavar='search words',help='start the chat list with this search')
     args = parser.parse_args()
     if args.self_test:
         self_test()
@@ -869,7 +987,7 @@ def main():
     if len(args.inputs) != 1:
         parser.error('provide a transcript or use --pick')
     with open(args.inputs[0]) as f:
-        title = clean(next(f).strip())
+        title = (clean(next(f).strip()), '')
         next(f)  # previous pager instructions
         next(f)  # blank line
         messages = [json.loads(line) for line in f if line.strip()]
