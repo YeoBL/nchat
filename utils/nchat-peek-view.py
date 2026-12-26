@@ -460,12 +460,29 @@ def position_text(lines, top, page, total):
 
 def render_images(placements):
     if not THUMBNAILS:
-        return
+        return False
     args = [THUMBNAILS]
     for path, x, y, w, h in placements:
         args.extend((path, str(x), str(y), str(w), str(h)))
-    subprocess.run(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                   timeout=30 if placements else 2, check=True)
+    try:
+        subprocess.run(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       timeout=30 if placements else 2, check=True)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return True
+
+
+def draw_images(win, placements):
+    available = [image for image in placements if os.path.isfile(image[0])]
+    if available and not render_images(available):
+        # The batch renderer may have drawn some images before failing.
+        render_images([])
+        available = []
+    if len(available) < len(placements):
+        for image in placements:
+            if image not in available:
+                put(win, image[2], '[image unavailable]', curses.A_DIM)
+        win.refresh()
 
 
 def cell_ratio():
@@ -760,7 +777,7 @@ def viewer(win, title, messages, sizes, back='Back'):
             due = time.monotonic() + 0.5
             dirty = False
         if not shown and pending and time.monotonic() >= due:
-            render_images(pending)
+            draw_images(win, pending)
             shown = True
         started = time.monotonic()
         try:
@@ -1107,8 +1124,7 @@ def browse(root, query, pick=pick_chat, view=None):
 def clear_images():
     # The viewer shares the terminal image store with nchat. Invalidate
     # retained placements after clearing it so fzf and nchat start clean.
-    with contextlib.suppress(OSError, subprocess.SubprocessError):
-        render_images([])
+    render_images([])
     clear_helper = find_helper('nchat-image-clear')
     if clear_helper:
         with contextlib.suppress(OSError, subprocess.SubprocessError):
@@ -1352,6 +1368,67 @@ def search_self_test():
     assert match_note(2, 12) == 'Match 3/12' and match_note(0, 12, True) == 'Match 1/12 · wrapped'
 
 
+class ViewerTestWindow:
+    """Collect frames from the viewer and feed it a scripted key sequence."""
+
+    def __init__(self, keys, rows=24, cols=80):
+        self.keys = iter(keys)
+        self.size = rows, cols
+        self.frames = []
+        self.lines = {}
+
+    def bkgd(self, *args): pass
+    def keypad(self, *args): pass
+    def timeout(self, *args): pass
+    def move(self, *args): pass
+    def getmaxyx(self): return self.size
+    def erase(self): self.lines = {}
+    def refresh(self): self.frames.append(self.lines.copy())
+
+    def addstr(self, y, x, text, attr):
+        self.lines[y] = (self.lines.get(y, '') if x else '') + text
+
+    def get_wch(self):
+        key = next(self.keys)
+        return key(self) if callable(key) else key
+
+    def run(self, messages, sizes=None, **overrides):
+        from unittest.mock import DEFAULT, patch
+
+        setup = {'THUMBNAILS': None, 'cell_ratio': lambda: 0.5, **overrides}
+        with patch.multiple(curses, curs_set=DEFAULT, start_color=DEFAULT, init_pair=DEFAULT,
+                            color_pair=DEFAULT), patch.dict(globals(), setup):
+            viewer(self, ('Synthetic chat', 'Telegram'), messages, sizes or {})
+
+
+def image_failure_self_test(root):
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    photo = root / 'vanishing.png'
+    photo.touch()  # The renderer sees a disappearing file; it needn't decode it.
+    info = '0,00,%s,%s' % (str(photo).encode().hex(), b'image/png'.hex())
+    messages = [dict(text='Transcript stays open', fileInfo=info)]
+    now = 0
+
+    def wait_for_render(_):
+        nonlocal now
+        now += 1
+        raise curses.error('timeout')
+
+    def run_renderer(args, **kwargs):
+        if str(photo) in args:
+            photo.unlink()
+            raise subprocess.CalledProcessError(1, args)
+
+    window = ViewerTestWindow([wait_for_render, 'q'])
+    with patch.object(subprocess, 'run', side_effect=run_renderer):
+        window.run(messages, {str(photo): (100, 100)}, time=SimpleNamespace(monotonic=lambda: now),
+                   THUMBNAILS='synthetic-renderer')
+    assert any('image unavailable' in line for line in window.frames[-1].values()), window.frames[-1]
+    assert 'Transcript stays open' in window.frames[-1].values()
+
+
 def hang_up_self_test(root):
     import pty
     import select
@@ -1425,6 +1502,7 @@ def self_test():
     with tempfile.TemporaryDirectory(prefix='nchat-peek-test-') as directory:
         root = Path(directory).resolve()
         hang_up_self_test(root)
+        image_failure_self_test(root)
         fake_home = root / 'home'
         fake_home.mkdir()
         env = {'HOME':str(fake_home),'XDG_CONFIG_HOME':str(root / 'xdg')}
