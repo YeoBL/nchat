@@ -544,6 +544,13 @@ func openFullImageInPreview(_ url: URL) {
     }
 }
 
+// Results of sends, dismissals and read requests are spoken by VoiceOver;
+// otherwise they would only change a label the user may not be focused on.
+func announceToVoiceOver(_ text: String) {
+    NSAccessibility.post(element: NSApplication.shared, notification: .announcementRequested,
+                         userInfo: [.announcement: text, .priority: NSAccessibilityPriorityLevel.high.rawValue])
+}
+
 // Drafts live only in memory; quitting is the one action that loses them.
 func confirmQuitLosingDrafts(_ count: Int) -> Bool {
     let alert = NSAlert()
@@ -756,6 +763,7 @@ final class UnreadPopoverController: NSViewController, NSTextViewDelegate {
     var onOpenImage: (URL) -> Void = openFullImageInPreview
     var onImageOpenError: (String) -> Void = imageOpenError
     var confirmQuitWithDrafts: (Int) -> Bool = confirmQuitLosingDrafts
+    var onAnnounce: (String) -> Void = announceToVoiceOver
     var maxHeight: CGFloat = 760
     var width: CGFloat = 454
     var targetContentSize = NSSize(width: 454, height: 100)
@@ -1307,9 +1315,11 @@ final class UnreadPopoverController: NSViewController, NSTextViewDelegate {
     }
 
     func didDismiss(_ chat: UnreadChat, entries: Set<String>, now: Date = Date()) {
-        dismissAfterSend.remove(chat.key)
+        let afterSend = dismissAfterSend.remove(chat.key) != nil
         actionErrors[chat.key] = nil
         guard !entries.isEmpty else { rebuild(); return }
+        // After ⌥⌘↩ the send announcement already says it was dismissed.
+        if !afterSend { onAnnounce("Dismissed \(clean(chat.name)). Undo is available for 10 seconds.") }
         // A repeat dismissal of the same chat extends one row; Undo restores both sets.
         let earlier = dismissals.filter { $0.chat.key == chat.key }.reduce(Set<String>()) { $0.union($1.entries) }
         dismissals.removeAll { $0.chat.key == chat.key }
@@ -1324,6 +1334,7 @@ final class UnreadPopoverController: NSViewController, NSTextViewDelegate {
             sendStatuses[chat.key] = "Submitted to \(chat.service). Not dismissed: \(error)"
             updateComposer()
         }
+        onAnnounce("\(clean(chat.name)): \(error)")
         rebuild()
     }
 
@@ -1344,10 +1355,15 @@ final class UnreadPopoverController: NSViewController, NSTextViewDelegate {
 
     func completeUndo(_ id: UUID, error: String?) {
         guard let index = dismissals.firstIndex(where: { $0.id == id }) else { return }
+        let name = clean(dismissals[index].chat.name)
         if let error = error {
             dismissals[index].restoring = false
             dismissals[index].error = error
-        } else { dismissals.remove(at: index) }
+            onAnnounce(error)
+        } else {
+            dismissals.remove(at: index)
+            onAnnounce("Restored \(name) to the widget.")
+        }
         rebuild()
     }
 
@@ -1431,6 +1447,7 @@ final class UnreadPopoverController: NSViewController, NSTextViewDelegate {
         if state.syncOffline { readStatuses[key] = markReadOfflineText }
         else if current.messageIDs.count > markReadLimit { readStatuses[key] = markReadLimitText }
         else { confirmingRead[key] = current; focusConfirmKey = key }
+        if let refusal = readStatuses[key] { onAnnounce(refusal) }
         rebuild()
     }
     @objc func cancelMarkRead(_ sender: ConfirmButton) {
@@ -1441,7 +1458,7 @@ final class UnreadPopoverController: NSViewController, NSTextViewDelegate {
     @objc func confirmMarkRead(_ sender: ConfirmButton) {
         // Removing the frozen request first makes a second click a no-op.
         guard let key = sender.chat?.key, let frozen = confirmingRead.removeValue(forKey: key) else { return }
-        if state.syncOffline { readStatuses[key] = markReadOfflineText; rebuild(); return }
+        if state.syncOffline { readStatuses[key] = markReadOfflineText; onAnnounce(markReadOfflineText); rebuild(); return }
         requestMarkRead(frozen)
     }
 
@@ -1470,7 +1487,8 @@ final class UnreadPopoverController: NSViewController, NSTextViewDelegate {
             if case .accepted = outcome { sendStatuses[chat.key] = "Submitted to \(chat.service). \(markReadAcceptedText)." }
             else { sendStatuses[chat.key] = "Submitted to \(chat.service). Not marked as read: \(detail)" }
             updateComposer()
-        }
+            onAnnounce(sendStatuses[chat.key]!)
+        } else { onAnnounce("\(clean(chat.name)): \(detail)") }
         rebuild()
     }
 
@@ -1613,6 +1631,7 @@ final class UnreadPopoverController: NSViewController, NSTextViewDelegate {
             unconfirmedTexts[chat.key] = text
         }
         updateComposer()
+        onAnnounce(sendStatuses[chat.key]!)
         // Failed or ambiguous sends preserve unread state; never retry a send
         // automatically just to complete the separate read action.
         if let target = readTarget { requestMarkRead(target) }
@@ -2250,6 +2269,45 @@ func testMarkReadConfirmation() {
         window.contentView = nil
     }
     window.close()
+    do {
+        let ui = UnreadPopoverController()
+        var spoken: [String] = []
+        ui.onAnnounce = { spoken.append($0) }
+        let chat = UnreadChat(id: "spoken", name: "Spoken chat", service: "WhatsApp", count: 2, latest: 1,
+                              cachePath: "/synthetic/WhatsAppMd_test/db.sqlite", messageIDs: ["a", "b"])
+        ui.state = Snapshot(chats: [chat])
+        ui.onMarkRead = { _ in }
+        ui.onClear = { _ in }
+        ui.replyChat = chat; ui.replyReference = "b"
+        ui.completeReply(chat, text: "x", outcome: .accepted)
+        ui.completeReply(chat, text: "x", outcome: .failed("nchat is not running. Draft kept."))
+        ui.completeReply(chat, text: "x", outcome: .unknown)
+        assert(spoken == ["Submitted to WhatsApp.", "nchat is not running. Draft kept.", "Send unconfirmed. Check the chat before resending."])
+        spoken.removeAll()
+        ui.requestMarkRead(chat)
+        ui.completeMarkRead(chat, outcome: .accepted)
+        ui.requestMarkRead(chat)
+        ui.completeMarkRead(chat, outcome: .failed(WidgetReplyBridge.markReadNotRunning))
+        assert(spoken == ["Spoken chat: \(markReadAcceptedText)", "Spoken chat: \(WidgetReplyBridge.markReadNotRunning)"])
+        spoken.removeAll()
+        ui.afterSend[chat.key] = .markRead(chat)
+        ui.completeReply(chat, text: "x", outcome: .accepted)
+        ui.completeMarkRead(chat, outcome: .failed("Read request rejected. Reopen the widget and retry."))
+        assert(spoken == ["Submitted to WhatsApp. Marking as read…",
+                          "Submitted to WhatsApp. Not marked as read: Read request rejected. Reopen the widget and retry."])
+        spoken.removeAll()
+        ui.didDismiss(chat, entries: ["spoken\na"])
+        ui.undoDismiss({ let b = UndoButton(); b.dismissal = ui.dismissals[0].id; return b }())
+        ui.completeUndo(ui.dismissals[0].id, error: nil)
+        ui.dismissFailed(chat, error: "Couldn't save the dismissal. Please retry.")
+        assert(spoken == ["Dismissed Spoken chat. Undo is available for 10 seconds.", "Restored Spoken chat to the widget.",
+                          "Spoken chat: Couldn't save the dismissal. Please retry."])
+        spoken.removeAll()
+        ui.state = Snapshot(chats: [chat], syncOffline: true)
+        ui.beginMarkRead({ let b = ChatActionButton(); b.chat = chat; return b }())
+        assert(spoken == [markReadOfflineText])
+    }
+    print("PASS: VoiceOver announcements for send, send-and-read, mark-read, dismiss, undo and refusal results")
     print("PASS: Mark N as read… only inside an expanded chat, opposite Message…; inline confirmation (Telegram note, Cancel default, Return/Esc cancel, typing safe), frozen IDs, no double submission, >100 refused, offline disabled, accepted/failed read-specific texts")
 }
 
