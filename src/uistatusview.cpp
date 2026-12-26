@@ -52,8 +52,12 @@ void UiStatusView::Draw()
 
     std::string chatStatus = m_Model->GetChatStatusLocked(currentChat.first, currentChat.second);
     const std::string modeTag = m_Model->GetModeTagLocked();
+    // While replying or editing, say to whom right after the mode tag. The
+    // quoted snippet is kept short so the chat name still fits.
+    const std::string context = m_Model->GetModeContextLocked(std::max(8, std::min(40, m_W / 5)));
     wstatus = std::wstring(statusVPad, ' ') +
       (modeTag.empty() ? std::wstring() : StrUtil::ToWString(modeTag + " ")) +
+      (context.empty() ? std::wstring() : StrUtil::ToWString(context + " \xc2\xb7 ")) +
       StrUtil::TrimWString(StrUtil::ToWString(name), m_W / 2) +
       StrUtil::ToWString(profileDisplayName) +
       StrUtil::ToWString(chatStatus);

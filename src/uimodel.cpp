@@ -3799,7 +3799,7 @@ std::string UiModel::Impl::GetModeTag()
     const std::string markRead = UiKeyConfig::GetKeyDisplay("mark_read");
     const bool unread = HasUnreadIncoming(m_CurrentChat.first, m_CurrentChat.second);
     if (!tag.empty()) tag += " ";
-    tag += (unread && !markRead.empty()) ? "[RECEIPTS OFF: " + markRead + " marks read]" : "[RECEIPTS OFF]";
+    tag += (unread && !markRead.empty()) ? "[RECEIPTS OFF: " + markRead + " marks loaded messages read]" : "[RECEIPTS OFF]";
   }
 
   return tag;
@@ -3850,20 +3850,17 @@ void UiModel::Impl::OnKeyMarkRead()
   UpdateStatus();
 }
 
-std::string UiModel::Impl::GetModeContext()
+std::string UiModel::Impl::GetModeContext(int p_SnippetW)
 {
+  // Shown in the status bar while replying or editing; the help bar has the keys.
   static const bool modeHint = UiConfig::GetBool("entry_mode_hint");
   if (!modeHint) return "";
   if (!GetEditMessageActive() && !GetSelectMessageActive()) return "";
 
-  const std::string send = UiKeyConfig::GetKeyDisplay("send_msg");
-  const std::string escape = UiKeyConfig::GetKeyDisplay("escape");
   if (GetEditMessageActive())
   {
-    return "\xe2\x9c\x8e Editing your message \xc2\xb7 " + send + " save \xc2\xb7 " + escape + " cancel";
+    return "\xe2\x9c\x8e Editing your message";
   }
-
-  if (!GetSelectMessageActive()) return "";
 
   ChatMessage reply;
   AddQuoteFromSelectedMessage(reply);
@@ -3881,10 +3878,11 @@ std::string UiModel::Impl::GetModeContext()
 
   std::string text = reply.quotedText.substr(0, reply.quotedText.find('\n'));
   if (text.empty()) text = "message";
-  text = StrUtil::ToString(StrUtil::TrimWString(StrUtil::ToWString(text), 40));
+  text = StrUtil::ToString(StrUtil::TrimWString(StrUtil::ToWString(text), std::max(4, p_SnippetW)));
+  // "(edited quote)" comes before the snippet so trimming can't hide it.
   const bool customQuote = (m_ReplyQuotes.find(m_CurrentChat) != m_ReplyQuotes.end());
-  return "\xe2\x86\xb3 Reply to " + sender + ": \xe2\x80\x9c" + text + "\xe2\x80\x9d" +
-    (customQuote ? " (edited quote)" : "") + " \xc2\xb7 " + send + " send \xc2\xb7 " + escape + " cancel";
+  return "\xe2\x86\xb3 Reply to " + sender + (customQuote ? " (edited quote)" : "") + ": \xe2\x80\x9c" + text +
+    "\xe2\x80\x9d";
 }
 
 bool UiModel::Impl::GetListDialogActive()
@@ -6132,10 +6130,10 @@ std::string UiModel::GetModeTagLocked()
   return GetImpl().GetModeTag();
 }
 
-std::string UiModel::GetModeContextLocked()
+std::string UiModel::GetModeContextLocked(int p_SnippetW)
 {
   nc_assert(m_ModelMutex.owns_lock());
-  return GetImpl().GetModeContext();
+  return GetImpl().GetModeContext(p_SnippetW);
 }
 
 void UiModel::DownloadAttachmentLocked(const std::string& p_ProfileId, const std::string& p_ChatId,

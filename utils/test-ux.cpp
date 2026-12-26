@@ -294,10 +294,19 @@ void TestModeIndicator(UiModel& model)
   const std::string context = impl.GetModeContext();
   assert(context.find("Reply to Test alpha") != std::string::npos);
   assert(context.find("First synthetic message") != std::string::npos);
-  assert(context.find("^X send") != std::string::npos);
+  // Short snippets for narrow status bars; an edited quote is named first.
+  assert(impl.GetModeContext(8).find("First s") != std::string::npos);
+  assert(impl.GetModeContext(8).find("synthetic message") == std::string::npos);
+  impl.m_ReplyQuotes[model.GetCurrentChatLocked()] = { "m1", "Custom quote" };
+  assert(impl.GetModeContext(8).find("Reply to Test alpha (edited quote): ") != std::string::npos);
+  impl.m_ReplyQuotes.erase(model.GetCurrentChatLocked());
   Draw(model);
-  assert(OnScreen("[SELECT]"));
-  assert(OnScreen("Reply to Test alpha"));
+  // The target is in the status bar, above the message box; the box keeps
+  // all of its rows for typing.
+  const int statusRow = LINES - 1 /*help*/ - model.GetImpl().m_View->m_EntryHeight - 1;
+  assert(Row(statusRow).find("[SELECT]") != std::string::npos);
+  assert(Row(statusRow).find("Reply to Test alpha") != std::string::npos);
+  assert(Row(statusRow + 1).find("Reply to") == std::string::npos);
   model.KeyHandler(UiKeyConfig::GetKey("escape"));
   assert(impl.GetModeTag().empty());
   Draw(model);
@@ -327,8 +336,8 @@ void TestReadReceiptsMode(UiModel& model, FakeProtocol& protocol)
   Draw(model);
   assert(protocol.Count(MarkMessageReadRequestType) == before);
   assert(!impl.m_Messages[Profile]["alpha"]["u1"].isRead);
-  assert(impl.GetModeTag().find("RECEIPTS OFF: F8 marks read") != std::string::npos);
-  assert(OnScreen("[RECEIPTS OFF: F8 marks read]"));
+  assert(impl.GetModeTag().find("RECEIPTS OFF: F8 marks loaded messages read") != std::string::npos);
+  assert(OnScreen("[RECEIPTS OFF: F8 marks loaded messages read]"));
 
   model.KeyHandler(UiKeyConfig::GetKey("mark_read"));
   assert(protocol.Count(MarkMessageReadRequestType) == before + 1);
