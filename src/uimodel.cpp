@@ -78,6 +78,8 @@ static int64_t SteadyTimeMSec()
     std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
+static constexpr int64_t PresenceAvailabilityIntervalMs = 5 * 60 * 1000;
+
 static bool HasIdSuffix(const std::string& p_Id, const std::string& p_Suffix)
 {
   return p_Id.size() >= p_Suffix.size() &&
@@ -2160,6 +2162,13 @@ void UiModel::Impl::MessageHandler(std::shared_ptr<ServiceMessage> p_ServiceMess
       {
         std::shared_ptr<SetStatusNotify> setStatusNotify = std::static_pointer_cast<SetStatusNotify>(p_ServiceMessage);
         LOG_TRACE(setStatusNotify->success ? "set status ok" : "set status failed");
+        if (setStatusNotify->success && setStatusNotify->isOnline &&
+            m_NextPresenceAvailabilityMs.count(profileId) &&
+            UiConfig::GetNum("presence_poll_enabled") != 0 && UiConfig::GetNum("presence_poll_count") > 0)
+        {
+          LOG_TRACE("renew presence subscriptions after available: %s", profileId.c_str());
+          m_PresencePoller.RefreshSubscriptions(profileId);
+        }
       }
       break;
 
@@ -2773,7 +2782,31 @@ void UiModel::Impl::ProcessTimers()
   // The presence poller uses monotonic time internally, so it must not be
   // gated by the wall-clock 200 ms window above (a backwards clock step
   // would stall polling). Its own scheduling is cheap at the UI tick rate.
+  RefreshPresenceAvailability(SteadyTimeMSec());
   ProcessPresencePoll();
+}
+
+void UiModel::Impl::RefreshPresenceAvailability(int64_t p_SteadyMs)
+{
+  if (m_NextPresenceAvailabilityMs.empty() || !m_Running ||
+      !UiConfig::GetBool("online_status_share") || !UiConfig::GetBool("presence_keep_available"))
+  {
+    return;
+  }
+
+  for (auto& refresh : m_NextPresenceAvailabilityMs)
+  {
+    const std::string& profileId = refresh.first;
+    // The timer tracks requested availability. Go may set FlagAway on a
+    // failed send, so allow a retry if the account is still meant to be available.
+    if (p_SteadyMs >= refresh.second && AnnounceOnline(profileId) &&
+        (Status::GetProfileFlags(profileId) & Status::FlagOnline))
+    {
+      refresh.second = p_SteadyMs + PresenceAvailabilityIntervalMs;
+      LOG_TRACE("refresh presence availability: %s", profileId.c_str());
+      SendStatusOnline(profileId, true);
+    }
+  }
 }
 
 void UiModel::Impl::SelectPresenceContacts(size_t p_Count)
@@ -3570,29 +3603,34 @@ bool UiModel::Impl::AnnounceOnline(const std::string& p_ProfileId)
 
 void UiModel::Impl::SetStatusOnline(const std::string& p_ProfileId, bool p_IsOnline)
 {
-  static const bool onlineStatusShare = UiConfig::GetBool("online_status_share");
-  if (!onlineStatusShare)
+  const bool requiresOnline = HasProtocolFeature(p_ProfileId, FeaturePresenceRequiresOnline);
+  if (!UiConfig::GetBool("online_status_share"))
   {
     // No announce is ever sent with sharing off, so a WhatsApp away flag
     // set at connect would stay stuck for the whole session; keep the
     // display truthful instead.
-    if (HasProtocolFeature(p_ProfileId, FeaturePresenceRequiresOnline))
+    m_NextPresenceAvailabilityMs.erase(p_ProfileId);
+    if (requiresOnline)
     {
       Status::Clear(p_ProfileId, Status::FlagAway);
     }
     return;
   }
 
-  std::shared_ptr<SetStatusRequest> setStatusRequest = std::make_shared<SetStatusRequest>();
-  setStatusRequest->isOnline = p_IsOnline;
-  LOG_TRACE("set status %s online %d", p_ProfileId.c_str(), (int)p_IsOnline);
-  SendProtocolRequest(p_ProfileId, setStatusRequest);
+  if (p_IsOnline && requiresOnline && UiConfig::GetBool("presence_keep_available"))
+  {
+    m_NextPresenceAvailabilityMs[p_ProfileId] = SteadyTimeMSec() + PresenceAvailabilityIntervalMs;
+  }
+  else
+  {
+    m_NextPresenceAvailabilityMs.erase(p_ProfileId);
+  }
+  SendStatusOnline(p_ProfileId, p_IsOnline);
 
-  if (p_IsOnline && HasProtocolFeature(p_ProfileId, FeaturePresenceRequiresOnline) &&
-      m_CurrentChat.first == p_ProfileId)
+  if (p_IsOnline && requiresOnline && m_CurrentChat.first == p_ProfileId)
     RequestUserStatusCurrentChat(); // Queue after available, including focus/reconnect.
 
-  if (!p_IsOnline && HasProtocolFeature(p_ProfileId, FeaturePresenceRequiresOnline))
+  if (!p_IsOnline && requiresOnline)
   {
     // For protocols that only deliver contact presence while we are marked online,
     // announcing offline (going away) stops further presence updates, so any typing
@@ -3631,6 +3669,14 @@ void UiModel::Impl::SetStatusOnline(const std::string& p_ProfileId, bool p_IsOnl
       UpdateStatus();
     }
   }
+}
+
+void UiModel::Impl::SendStatusOnline(const std::string& p_ProfileId, bool p_IsOnline)
+{
+  auto request = std::make_shared<SetStatusRequest>();
+  request->isOnline = p_IsOnline;
+  LOG_TRACE("set status %s online %d", p_ProfileId.c_str(), (int)p_IsOnline);
+  SendProtocolRequest(p_ProfileId, request);
 }
 
 int UiModel::Impl::GetHistoryLines()

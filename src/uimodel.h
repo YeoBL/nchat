@@ -103,6 +103,7 @@ private:
     std::unordered_map<std::string, std::shared_ptr<Protocol>> GetProtocols();
     bool Process();
     void ProcessTimers();
+    void RefreshPresenceAvailability(int64_t p_SteadyMs);
     void ProcessPresencePoll();
     void SelectPresenceContacts(size_t p_Count);
 
@@ -143,6 +144,7 @@ private:
     void ExpireTyping(int64_t p_SteadyNowMs);
     bool ClearTyping(const std::string& p_ProfileId, const std::string& p_ChatId, const std::string& p_UserId);
     void SetStatusOnline(const std::string& p_ProfileId, bool p_IsOnline);
+    void SendStatusOnline(const std::string& p_ProfileId, bool p_IsOnline);
     void RequestContacts();
     int GetScreenWidth();
     int GetScreenHeight();
@@ -323,6 +325,7 @@ private:
     std::unordered_map<std::string, std::unordered_map<std::string, bool>> m_UserRecently;
     std::set<std::pair<std::string, std::string>> m_RequestedUserStatuses;
     PresencePoller m_PresencePoller;
+    std::map<std::string, int64_t> m_NextPresenceAvailabilityMs;
     int64_t m_NextPresenceInitRetryMs = 0;
     int64_t m_LastPresenceFlushMs = 0;
     int64_t m_NextPresenceSelectionMs = 0;
