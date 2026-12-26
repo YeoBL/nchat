@@ -196,6 +196,13 @@ def vocabulary_checks():
     check(app.status_label(old, now, 24) == 'Last seen 25 Dec · stale', 'Time was not dropped before stale')
     check(app.status_label(old, now, 20) == 'Last seen 25 Dec', 'Stale was not dropped last')
     check(app.status_label(old, now, 10).endswith('…'), 'A too-narrow cell is not clipped visibly')
+    yesterday = dict(item(stale, seen=local(2026, 12, 26, 23, 35)), service='Telegram')
+    person = dict(name='Synthetic contact', manual=False, members=[yesterday])
+    panel = app.panel_lines(person, now, 215)
+    check(any('Last seen yesterday 23:35 · stale · Checked 18m ago' in text for text, _ in panel),
+          'The wide panel dropped the platform time: %r' % panel)
+    check(app.service_summary(person, 'Telegram', now, 70) == 'Last seen yesterday · stale',
+          'The list cell did not keep its 30-cell limit')
     detail = app.status_detail('WhatsApp', item(now - 4 * minute, seen=local(2026, 12, 27, 0, 51)), now, 100)
     check(detail == 'WhatsApp 1001 · Last seen today 00:51 · Checked 4m ago', 'Panel wording: %r' % detail)
     detail = app.status_detail('Telegram', item(fresh, on=1), now, 100)

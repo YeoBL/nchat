@@ -787,8 +787,9 @@ def status_report(item, now):
     else:
         # Keep "stale" longer than the clock time; drop it only last.
         labels = [form + ' · stale' for form in forms] + forms[-1:]
+    panel = labels[0]
     labels = [label for label in labels if text_cells(label) <= LABEL_CELLS] or labels[-1:]
-    return dict(labels=labels, panel=labels[0], checked=checked)
+    return dict(labels=labels, panel=panel, checked=checked)
 
 
 def status_label(item, now, cells=LABEL_CELLS):
