@@ -116,6 +116,10 @@ struct Snapshot: Codable {
         !syncOffline && error == nil && chats.contains { $0.isFavourite == true && $0.count > 0 }
     }
     var title: String { syncOffline ? "nchat offline" : (error == nil ? "nchat \(total)" : "nchat ?") }
+    // Which services the unread chats come from, for the menu-bar icon colour.
+    var unreadServices: Set<String> {
+        syncOffline || error != nil ? [] : Set(chats.filter { $0.count > 0 }.map(\.service))
+    }
 }
 
 struct CacheError: Error, CustomStringConvertible {
@@ -450,13 +454,28 @@ func menuLines(_ snapshot: Snapshot) -> [String] {
     }
 }
 
+// Favourite unreads stay amber. Otherwise green means only WhatsApp, blue only
+// Telegram and purple both. No unreads, offline and errors keep the template icon.
+func unreadStatusColour(_ state: Snapshot) -> NSColor? {
+    if state.hasFavouriteUnread { return .systemOrange }
+    let services = state.unreadServices
+    if services.isEmpty { return nil }
+    if services == ["WhatsApp"] { return .systemGreen }
+    if services == ["Telegram"] { return .systemBlue }
+    return .systemPurple
+}
+
 func unreadStatusImage(_ state: Snapshot) -> NSImage? {
     let symbol = state.syncOffline || state.error != nil ? "exclamationmark.bubble" :
         (state.total > 0 ? "bubble.left.fill" : "bubble.left")
-    let image = NSImage(systemSymbolName: symbol, accessibilityDescription:
-        state.hasFavouriteUnread ? "Unread from a favourite chat" : "nchat unread messages")
-    if state.hasFavouriteUnread {
-        let coloured = image?.withSymbolConfiguration(.init(paletteColors: [.systemOrange]))
+    let services = state.unreadServices
+    let description = state.hasFavouriteUnread ? "Unread from a favourite chat" :
+        services == ["WhatsApp"] ? "nchat unread WhatsApp messages" :
+        services == ["Telegram"] ? "nchat unread Telegram messages" :
+        services.isEmpty ? "nchat unread messages" : "nchat unread WhatsApp and Telegram messages"
+    let image = NSImage(systemSymbolName: symbol, accessibilityDescription: description)
+    if let colour = unreadStatusColour(state) {
+        let coloured = image?.withSymbolConfiguration(.init(paletteColors: [colour]))
         coloured?.isTemplate = false
         if let coloured = coloured { return coloured }
     }
@@ -1820,8 +1839,23 @@ func selfTest() throws {
     try dismissReader.clear(selected)
     expect(dismissReader.snapshot().chats.map { $0.id } == ["two"])
     expect(!dismissReader.snapshot().hasFavouriteUnread)
-    expect(unreadStatusImage(dismissReader.snapshot())?.isTemplate == true)
+    expect(unreadStatusColour(dismissReader.snapshot()) == .systemBlue) // Only Telegram's "two" remains.
     print("PASS: favourite unread badge updates with membership and dismissal; archived and offline states stay normal")
+    let wa = UnreadChat(id: "w", name: "W", service: "WhatsApp", count: 1, latest: 1, cachePath: "wa")
+    let tg = UnreadChat(id: "t", name: "T", service: "Telegram", count: 2, latest: 2, cachePath: "tg")
+    let readTg = UnreadChat(id: "r", name: "R", service: "Telegram", count: 0, latest: 3, cachePath: "tg")
+    var favouriteWa = wa; favouriteWa.isFavourite = true
+    expect(unreadStatusColour(Snapshot(chats: [])) == nil)
+    expect(unreadStatusImage(Snapshot(chats: []))?.isTemplate == true)
+    expect(unreadStatusColour(Snapshot(chats: [wa])) == .systemGreen)
+    expect(unreadStatusColour(Snapshot(chats: [wa, readTg])) == .systemGreen) // Zero-count rows don't count.
+    expect(unreadStatusColour(Snapshot(chats: [tg])) == .systemBlue)
+    expect(unreadStatusColour(Snapshot(chats: [wa, tg])) == .systemPurple)
+    expect(unreadStatusColour(Snapshot(chats: [favouriteWa, tg])) == .systemOrange)
+    expect(unreadStatusColour(Snapshot(chats: [wa, tg], syncOffline: true)) == nil)
+    expect(unreadStatusColour(Snapshot(chats: [wa], error: "busy")) == nil)
+    expect(unreadStatusImage(Snapshot(chats: [tg]))?.isTemplate == false)
+    print("PASS: menu-bar icon is green for WhatsApp-only, blue for Telegram-only, purple for both; favourites stay amber; empty/offline/error stay plain")
     try expect(dismissReader.preview(selected).isEmpty)
     try expect(Data(contentsOf: URL(fileURLWithPath: path)) == cacheBeforeClear)
     let reopened = Reader(root: root.appendingPathComponent("history").path, checkBackend: false)
