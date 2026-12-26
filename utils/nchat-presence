@@ -1600,6 +1600,7 @@ def browse_current(win, args):
     win.timeout(1000)
     contacts = []
     query, service, searching, selection, top = args.pattern, 'All', False, 0, 0
+    applied_query = query
     loaded_at, loaded_revision = None, None
     next_check, refresh_requested = 0, True
     notes = Notes(IDLE_NOTE)
@@ -1724,7 +1725,7 @@ def browse_current(win, args):
                 searching = False
                 continue
             elif key in ('\x1b', '\x03'):
-                query, searching = '', False
+                query, searching = applied_query, False
                 selection, top = 0, 0
                 continue
             elif key in ('\x7f', '\b', curses.KEY_BACKSPACE):
@@ -1757,6 +1758,7 @@ def browse_current(win, args):
             browse_person(win, args, rows[selection])
             continue
         elif key in ('/', '\x06', 'f'):
+            applied_query = query
             searching = True
         elif key == '\x1b':
             query, service, selection, top = '', 'All', 0, 0

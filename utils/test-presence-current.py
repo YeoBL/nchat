@@ -659,6 +659,14 @@ with tempfile.TemporaryDirectory(prefix='nchat-current-ui-') as temporary:
     with patch.object(curses, 'curs_set'), patch.object(curses, 'has_colors', return_value=False):
         app.browse_current(window, args)
     check(any('qq_' in frame[2][0] for frame in window.frames), 'Typing q in search exits the browser')
+    window = Window(['\t', '/', 'x', '\x1b', '\x1b', 'q'], 80)
+    with patch.object(curses, 'curs_set'):
+        app.browse_current(window, argparse.Namespace(**dict(vars(args), pattern='Alex')))
+    check('Alexx_' in window.frames[3][2][0], 'Search did not preview the edited query')
+    check('WITH TELEGRAM · Find Alex' in window.frames[4][2][0]
+          and 'Alex' in panel_title(window.frames[4]), 'Esc did not restore the applied search')
+    check('ALL PEOPLE' in window.frames[5][2][0] and 'Find Alex' not in window.frames[5][2][0],
+          'A second Esc did not clear the search and service filters')
     alex_tg = next(item for item in contacts if item['key'] == ('Telegram_fixture', '101'))
     alex_wa = next(item for item in contacts if item['key'] == ('WhatsAppMd_fixture', '123@s.whatsapp.net'))
     alex_person = {'name': 'Alex',
