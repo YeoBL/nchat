@@ -1180,7 +1180,7 @@ void WmNewMessagesNotify(int p_ConnId, char* p_ChatId, char* p_MsgId, char* p_Se
   free(p_FilePath);
 }
 
-void WmNewStatusNotify(int p_ConnId, char* p_UserId, int p_IsOnline, int p_TimeSeen)
+void WmNewStatusNotify(int p_ConnId, char* p_UserId, char* p_AliasId, int p_IsOnline, int p_TimeSeen)
 {
   WmChat* instance = WmChat::GetInstance(p_ConnId);
   if (instance != nullptr)
@@ -1190,6 +1190,7 @@ void WmNewStatusNotify(int p_ConnId, char* p_UserId, int p_IsOnline, int p_TimeS
     std::shared_ptr<ReceiveStatusNotify> receiveStatusNotify =
       std::make_shared<ReceiveStatusNotify>(instance->GetProfileId());
     receiveStatusNotify->userId = userId;
+    receiveStatusNotify->aliasId = p_AliasId;
     receiveStatusNotify->isOnline = (p_IsOnline == 1);
     receiveStatusNotify->timeSeen = (p_TimeSeen > 0) ? (((int64_t)p_TimeSeen) * 1000) : -1;
 
@@ -1200,6 +1201,7 @@ void WmNewStatusNotify(int p_ConnId, char* p_UserId, int p_IsOnline, int p_TimeS
   }
 
   free(p_UserId);
+  free(p_AliasId);
 }
 
 void WmNewTypingNotify(int p_ConnId, char* p_ChatId, char* p_UserId, int p_IsTyping)

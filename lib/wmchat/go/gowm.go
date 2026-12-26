@@ -901,7 +901,7 @@ type WmEventHandler struct {
 	connId          int
 	importedHistory bool
 	notifyMessage   messageNotifyFunc                                // Optional per-handler sink for offline bridge fixtures.
-	notifyStatus    func(int, string, int, int)                      // Optional offline presence sink.
+	notifyStatus    func(int, string, string, int, int)              // Optional offline presence sink.
 	notifyContact   func(int, string, string, string, int, int, int) // Optional offline contact sink.
 }
 
@@ -1171,14 +1171,18 @@ func (handler *WmEventHandler) HandleUndecryptableMessage(evt *events.Undecrypta
 }
 
 func (handler *WmEventHandler) HandlePresence(presence *events.Presence) {
-	if presence != nil && (presence.From.Server == types.DefaultUserServer || presence.From.Server == types.HiddenUserServer) {
+	if presence != nil && presence.From.User != "" && (presence.From.Server == types.DefaultUserServer || presence.From.Server == types.HiddenUserServer) {
 		connId := handler.connId
 		var client *whatsmeow.Client = GetClient(connId)
 		if client == nil {
 			LOG_WARNING("client is nil")
 			return
 		}
-		userId := GetUserId(client, nil, &presence.From)
+		user, alias := presenceIdentities(context.TODO(), client.Store.LIDs, presence.From)
+		aliasId := ""
+		if !alias.IsEmpty() {
+			aliasId = StrFromJid(alias)
+		}
 		isOnline := !presence.Unavailable
 		timeSeen := 0 // Unknown/hidden, never convert Go's zero time to a date.
 		if !isOnline && !presence.LastSeen.IsZero() && presence.LastSeen.Unix() > 0 && presence.LastSeen.Unix() <= math.MaxInt32 {
@@ -1188,7 +1192,7 @@ func (handler *WmEventHandler) HandlePresence(presence *events.Presence) {
 		if notify == nil {
 			notify = CWmNewStatusNotify
 		}
-		notify(connId, userId, BoolToInt(isOnline), timeSeen)
+		notify(connId, StrFromJid(user), aliasId, BoolToInt(isOnline), timeSeen)
 	}
 }
 
@@ -1720,20 +1724,20 @@ func GetContacts(connId int) {
 				name = preferKnownName(connId, userId, name)
 				// check for phone-number based id
 				if pid, _ := client.Store.LIDs.GetPNForLID(ctx, jid); !pid.IsEmpty() {
-					// Prefer a saved PN contact name, then this LID's name, then its number.
+					// Keep the same name on both addresses so presence stored under the PN
+					// can use a name learned from a LID-only contact entry.
 					userPid := StrFromJid(pid)
 					phone := PhoneFromUserId(userPid)
-					if pname, ok := userIdNames[userPid]; ok && pname != "+"+phone {
-						aliasUserIdNames[userId] = pname
+					if pname := userIdNames[userPid]; pname != "" && pname != "+"+phone {
+						name = pname
+					} else if name == "" && phone != "" {
+						name = "+" + phone
+					}
+					if name != "" {
+						userIdNames[userPid] = name
+						userIdPhones[userPid] = phone
+						aliasUserIdNames[userId] = name
 						userIdPhones[userId] = phone
-					} else {
-						if name == "" && phone != "" {
-							name = "+" + phone
-						}
-						if name != "" {
-							userIdNames[userId] = name
-							userIdPhones[userId] = phone
-						}
 					}
 					continue
 				}
@@ -3772,12 +3776,12 @@ func WmGetStatus(connId int, userId string) int {
 
 	// ignore presence requests for groups
 	userJid, parseErr := types.ParseJID(userId)
-	if parseErr != nil || userJid.IsEmpty() || (userJid.Server != types.DefaultUserServer && userJid.Server != types.HiddenUserServer) {
+	if parseErr != nil || userJid.User == "" || (userJid.Server != types.DefaultUserServer && userJid.Server != types.HiddenUserServer) {
 		return -1
 	}
 
 	// ignore presence requests for self
-	isSelfUser := IsSelfUser(client, userId)
+	isSelfUser := IsSelfUser(client, StrFromJid(userJid))
 	if isSelfUser {
 		return -1
 	}
@@ -3785,7 +3789,7 @@ func WmGetStatus(connId int, userId string) int {
 	// subscribe user presence
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	err := client.SubscribePresence(ctx, userJid)
+	err := subscribeUserPresence(ctx, client.Store.LIDs, userJid, client.SubscribePresence)
 
 	// log any error
 	if err != nil {

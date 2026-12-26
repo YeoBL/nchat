@@ -18,6 +18,7 @@
 #include "localfeatures.h"
 #include "messagecache.h"
 #include "protocolutil.h"
+#include "status.h"
 #include "strutil.h"
 #include "timeutil.h"
 #include "uicolorconfig.h"
@@ -324,6 +325,80 @@ void TestPresencePollCounts()
   UiConfig::SetNum("presence_poll_count", 50);
   UiConfig::SetNum("presence_poll_enabled", 0);
   std::cout << "PASS: per-service presence limits, fallback, matched contacts and subscription refresh\n";
+}
+
+void TestWhatsAppPresenceAliases()
+{
+  struct PresenceProtocol : FakeProtocol
+  {
+    std::vector<std::string> polls;
+    bool HasFeature(ProtocolFeature feature) const override
+    {
+      return feature == FeatureBackgroundPresencePoll || feature == FeaturePresenceRequiresOnline;
+    }
+    void SendRequest(std::shared_ptr<RequestMessage> request) override
+    {
+      if (request->GetMessageType() == GetPresenceRequestType)
+        polls.push_back(std::static_pointer_cast<GetPresenceRequest>(request)->userId);
+      FakeProtocol::SendRequest(request);
+    }
+  };
+
+  UiConfig::SetNum("presence_poll_enabled", 1);
+  UiConfig::SetNum("presence_poll_count_whatsapp", 2);
+  UiConfig::SetNum("online_status_share", 1);
+  UiModel owner;
+  owner.Init();
+  auto& model = owner.GetImpl();
+  const std::string profile = "WhatsAppMd_lid_presence";
+  const std::string lid = "90001@lid", lidOnly = "90002@lid", phone = "15550000001@s.whatsapp.net";
+  auto protocol = std::make_shared<PresenceProtocol>();
+  protocol->profile = profile;
+  model.m_Protocols[profile] = protocol;
+  Status::Set(profile, Status::FlagOnline);
+  model.m_ChatInfos[profile][lid].lastMessageTime = 30;
+  model.m_ChatInfos[profile][lidOnly].lastMessageTime = 10;
+  auto& poller = model.m_PresencePoller;
+  model.ProcessPresencePoll();
+  assert(model.m_PresenceContacts.at(profile) == (std::vector<std::string>{lid, lidOnly}));
+
+  // A response carrying the PN can be recorded immediately, before contact
+  // metadata or the next selection pass has connected it to the active LID.
+  auto status = std::make_shared<ReceiveStatusNotify>(profile);
+  status->userId = phone; status->aliasId = lid; status->timeSeen = 1794266606000;
+  model.MessageHandler(status);
+  assert(model.m_UserTimeSeen.at(profile).at(lid) == status->timeSeen);
+  assert(model.GetChatStatus(profile, lid).find("last seen ") != std::string::npos);
+
+  // PN and LID chat entries for one person consume one slot. The LID-only
+  // contact remains selected, receives status and retains its original ID.
+  model.m_ChatInfos[profile][phone].lastMessageTime = 20;
+  model.ProcessPresencePoll();
+  assert(model.m_PresenceContacts.at(profile) == (std::vector<std::string>{phone, lidOnly}));
+  status->userId = lidOnly; status->aliasId.clear(); status->timeSeen = -1; status->isOnline = true;
+  model.MessageHandler(status);
+  assert(model.GetChatStatus(profile, lidOnly) == " (online)");
+
+  protocol->polls.clear();
+  for (auto& schedule : poller.m_NextPollMs.at(profile)) schedule.second = poller.SteadyNow();
+  poller.m_LastDispatchMs[profile] = 0;
+  model.ProcessPresencePoll();
+  assert(std::set<std::string>(protocol->polls.begin(), protocol->polls.end()) ==
+         (std::set<std::string>{phone, lidOnly}));
+  assert(protocol->polls.size() == 2);
+  protocol->AssertNoMutations();
+
+  assert(poller.Flush(true) && poller.Drain());
+  const auto history = FileUtil::ReadFile(FileUtil::GetApplicationDir() + "/presence/history." +
+                                        StrUtil::StrToHex(profile) + ".jsonl");
+  assert(history.find("\"u\":\"" + phone + "\",\"on\":0,\"seen\":1794266606000") != std::string::npos);
+  assert(history.find("\"u\":\"" + lidOnly + "\",\"on\":1") != std::string::npos);
+  assert(history.find(lid + "\"") == std::string::npos);
+  Status::Clear(profile, Status::FlagOnline);
+  owner.Cleanup();
+  UiConfig::SetNum("presence_poll_count_whatsapp", -1);
+  UiConfig::SetNum("presence_poll_enabled", 0);
+  std::cout << "PASS: WhatsApp LID-only polling, PN/LID reconciliation, history and visible chat status\n";
 }
 }
 
@@ -963,6 +1038,7 @@ int main()
     std::cout << "PASS: Ctrl+V explains phone-only WhatsApp View Once without a provider request and preserves explicit open for delivered media\n";
   }
   TestPresencePollCounts();
+  TestWhatsAppPresenceAliases();
   UiKeyConfig::Cleanup();
   UiColorConfig::Cleanup();
   endwin();

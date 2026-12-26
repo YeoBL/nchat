@@ -106,6 +106,7 @@ private:
     void RefreshPresenceAvailability(int64_t p_SteadyMs);
     void ProcessPresencePoll();
     void SelectPresenceContacts();
+    std::string GetPresenceContactPhone(const std::string& p_ProfileId, const std::string& p_UserId) const;
 
     std::string GetLastMessageId(const std::string& p_ProfileId, const std::string& p_ChatId,
                                  bool p_SkipMembership = false);
@@ -330,6 +331,7 @@ private:
     int64_t m_LastPresenceFlushMs = 0;
     int64_t m_NextPresenceSelectionMs = 0;
     std::map<std::string, std::vector<std::string>> m_PresenceContacts;
+    std::unordered_map<std::string, std::unordered_map<std::string, std::string>> m_PresenceAliasPhones;
     std::string m_PresenceLinksError;
 
     std::unordered_map<std::string, std::unordered_map<std::string, std::vector<std::string>>> m_GroupMembers;

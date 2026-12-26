@@ -10,7 +10,7 @@
 // While nchat runs, this polls the online/last-seen status of the most
 // recent private contacts of each account and persists a local activity
 // history on disk. Users whose status yields no observable data across a
-// configured eligible-observation window (hidden status) are skipped.
+// configured eligible-observation window (hidden status) leave normal polling.
 //
 // Persistence layout under <appdir>/presence/:
 //   history.<hex-profile>.jsonl  append-only samples, heartbeats and markers
@@ -92,13 +92,15 @@ public:
   // for continuously selected users, marks never-observed users hidden
   // after p_HiddenDetectMs of eligible time, and returns the user ids due
   // for a poll request now (bounded by a small per-tick dispatch budget).
+  // If p_HiddenRecheckMs is positive, hidden candidates are probed at that
+  // interval after an initial probe at the ordinary cadence.
   std::vector<std::string> Tick(int64_t p_SteadyMs, int64_t p_WallMs,
                                 const std::string& p_ProfileId,
                                 const std::vector<std::string>& p_Candidates,
                                 int64_t p_PollIntervalMs,
                                 int64_t p_FastIntervalMs,
                                 int64_t p_HiddenDetectMs,
-                                bool p_CanObserve);
+                                bool p_CanObserve, int64_t p_HiddenRecheckMs = 0);
 
   // Bring the selected contacts' next polls forward after a successful
   // availability announce. Requests still share the normal dispatch budget.
@@ -116,10 +118,12 @@ public:
   // response). p_SteadyMs is monotonic (heartbeat cadence), p_WallMs is the
   // stored timestamp. Only candidate users are recorded; identical
   // consecutive observations are coalesced. Observable data clears a
-  // previous hidden mark so the user returns to the poll set.
+  // previous hidden mark so the user returns to the poll set. The optional
+  // alias can qualify a pending response while selection still uses that
+  // address. Only the canonical ID is written to history.
   void RecordStatus(int64_t p_SteadyMs, int64_t p_WallMs, const std::string& p_ProfileId,
                     const std::string& p_UserId, bool p_IsOnline,
-                    int64_t p_TimeSeen, bool p_Recently);
+                    int64_t p_TimeSeen, bool p_Recently, const std::string& p_AliasId = "");
 
   // Re-affirm the last recorded observation with a heartbeat line
   // ("hb":1). Does nothing for users with no observation yet. The heartbeat
@@ -354,7 +358,8 @@ inline std::vector<std::string> PresencePoller::Tick(int64_t p_SteadyMs, int64_t
                                                      int64_t p_PollIntervalMs,
                                                      int64_t p_FastIntervalMs,
                                                      int64_t p_HiddenDetectMs,
-                                                     bool p_CanObserve)
+                                                     bool p_CanObserve,
+                                                     int64_t p_HiddenRecheckMs)
 {
   if (!m_Initialized) return std::vector<std::string>();
 
@@ -400,16 +405,14 @@ inline std::vector<std::string> PresencePoller::Tick(int64_t p_SteadyMs, int64_t
   lastTick = p_SteadyMs;
   m_LastObserved[p_ProfileId] = p_CanObserve;
 
-  // Selected = non-hidden candidates. Eligible time accrues only to users
-  // that were already selected in the previous tick, so newcomers never
-  // inherit elapsed time from before they joined.
+  // Eligible time accrues only to users already selected in the previous
+  // tick, so newcomers never inherit elapsed time from before they joined.
   auto& prev = m_PrevSelected[p_ProfileId];
   std::unordered_set<std::string> nowSelected;
   for (const std::string& userId : p_Candidates)
   {
     UserState& st = states[userId];
-    if (st.hidden) continue;
-    if (delta > 0 && prev.count(userId))
+    if (!st.hidden && delta > 0 && prev.count(userId))
     {
       // Overflow-safe accumulation: saturate instead of wrapping.
       if (st.eligibleMs > INT64_MAX - delta)
@@ -422,7 +425,7 @@ inline std::vector<std::string> PresencePoller::Tick(int64_t p_SteadyMs, int64_t
       }
       softDirty = true;
     }
-    if (st.dataMs == 0 && p_HiddenDetectMs > 0 && st.eligibleMs >= p_HiddenDetectMs)
+    if (!st.hidden && st.dataMs == 0 && p_HiddenDetectMs > 0 && st.eligibleMs >= p_HiddenDetectMs)
     {
       st.hidden = true;
       dirty = true;
@@ -430,9 +433,8 @@ inline std::vector<std::string> PresencePoller::Tick(int64_t p_SteadyMs, int64_t
                 "{\"ts\":" + std::to_string(p_WallMs) +
                 ",\"u\":\"" + EscapeJson(userId) + "\",\"mark\":\"hidden\"}",
                 true /* marker */);
-      continue;
     }
-    nowSelected.insert(userId);
+    if (!st.hidden || p_HiddenRecheckMs > 0) nowSelected.insert(userId);
   }
 
   // Drop schedules for users no longer selected.
@@ -476,6 +478,7 @@ inline std::vector<std::string> PresencePoller::Tick(int64_t p_SteadyMs, int64_t
   {
     for (auto& poll : nextPoll)
     {
+      if (states.at(poll.first).hidden) continue;
       const int64_t deadline = p_SteadyMs + UniformInt(0, s_SubscriptionRefreshWindowMs - 1);
       poll.second = poll.second < p_SteadyMs ? deadline : std::min(poll.second, deadline);
     }
@@ -497,14 +500,16 @@ inline std::vector<std::string> PresencePoller::Tick(int64_t p_SteadyMs, int64_t
     {
       int64_t& t = nextPoll[userId];
       int64_t& sched = scheduled[userId];
-      const int64_t interval = userInterval(rank[userId]);
+      const bool hidden = states.at(userId).hidden;
+      if (hidden && !p_CanObserve) continue;
+      const int64_t interval = hidden ? p_HiddenRecheckMs : userInterval(rank[userId]);
       if (sched != 0 && interval < sched && t > p_SteadyMs)
       {
         t = std::min(t, p_SteadyMs + UniformInt(0, interval - 1));
       }
       sched = interval;
       if (t > p_SteadyMs) continue;
-      if (t < p_SteadyMs - 2 * interval)
+      if (!hidden && t < p_SteadyMs - 2 * interval)
       {
         t = p_SteadyMs + UniformInt(0, interval - 1);
         continue;
@@ -569,7 +574,8 @@ inline void PresencePoller::QueueLine(const std::string& p_ProfileId, const std:
 inline void PresencePoller::RecordStatus(int64_t p_SteadyMs, int64_t p_WallMs,
                                          const std::string& p_ProfileId,
                                          const std::string& p_UserId, bool p_IsOnline,
-                                         int64_t p_TimeSeen, bool p_Recently)
+                                         int64_t p_TimeSeen, bool p_Recently,
+                                         const std::string& p_AliasId)
 {
   if (!m_Initialized) return;
 
@@ -580,7 +586,8 @@ inline void PresencePoller::RecordStatus(int64_t p_SteadyMs, int64_t p_WallMs,
   // otherwise a WhatsApp contact (unsubscribed while hidden) could never
   // recover.
   const auto trackedIt = m_Tracked.find(p_ProfileId);
-  const bool tracked = (trackedIt != m_Tracked.end()) && trackedIt->second.count(p_UserId);
+  const bool tracked = (trackedIt != m_Tracked.end()) &&
+    (trackedIt->second.count(p_UserId) || (!p_AliasId.empty() && trackedIt->second.count(p_AliasId)));
   if (!tracked)
   {
     bool recoverable = false;
@@ -648,6 +655,12 @@ inline void PresencePoller::RecordHeartbeat(int64_t p_SteadyMs, int64_t p_WallMs
 {
   if (!m_Initialized) return;
   if (p_HeartbeatMs < 1000) p_HeartbeatMs = 1000;
+  const auto profile = m_UserStates.find(p_ProfileId);
+  if (profile != m_UserStates.end())
+  {
+    const auto user = profile->second.find(p_UserId);
+    if (user != profile->second.end() && user->second.hidden) return;
+  }
 
   LastSample& last = m_LastSamples[p_ProfileId][p_UserId];
   if (last.tsMs == 0)

@@ -62,6 +62,16 @@ inline std::string Phone(std::string value)
   return digits.size() >= 7 && digits.size() <= 15 && digits[0] != '0' ? digits : "";
 }
 
+inline Key PollKey(const Contact& contact)
+{
+  if (Service(contact.key.first) == "WhatsApp" && EndsWith(contact.key.second, "@lid"))
+  {
+    const auto phone = Phone(contact.phone);
+    if (!phone.empty()) return {contact.key.first, phone + "@s.whatsapp.net"};
+  }
+  return contact.key;
+}
+
 // Read only the existing private display-link file. A malformed snapshot is
 // ignored as a whole, matching the viewer's automatic-match fallback.
 inline std::vector<Link> ReadLinks(const std::string& path, std::string& error)
@@ -163,8 +173,10 @@ inline Selection Select(std::vector<Contact> contacts, const std::map<std::strin
   for (const auto& link : links) parents[root(link.second)] = root(link.first);
   std::map<Key, int64_t> selected;
   std::map<std::string, size_t> ranks;
+  std::set<Key> ranked;
   for (const auto& contact : contacts)
-    if (contact.hasChat && ranks[contact.key.first]++ < counts.at(contact.key.first))
+    if (contact.hasChat && ranked.insert(PollKey(contact)).second &&
+        ranks[contact.key.first]++ < counts.at(contact.key.first))
     {
       const auto key = root(contact.key);
       selected[key] = std::max(selected[key], contact.lastMessageTime);
@@ -176,10 +188,14 @@ inline Selection Select(std::vector<Contact> contacts, const std::map<std::strin
     return timeA > timeB;
   });
   Selection result;
+  std::set<Key> included;
   // Zero-count profiles can link identities, but cannot contribute polls.
   for (const auto& contact : contacts)
     if (counts.at(contact.key.first) > 0 && selected.count(root(contact.key)))
-      result[contact.key.first].push_back(contact.key.second);
+    {
+      const auto key = PollKey(contact);
+      if (included.insert(key).second) result[key.first].push_back(key.second);
+    }
   return result;
 }
 }

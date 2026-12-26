@@ -13,7 +13,7 @@ package main
 // extern void WmNewChatsNotify(int p_ConnId, char* p_ChatId, int p_IsUnread, int p_IsMuted, int p_IsPinned, int p_IsArchived, int p_LastMessageTime);
 // extern void WmNewGroupMembersNotify(int p_ConnId, char* p_ChatId, char* p_MembersJson);
 // extern void WmNewMessagesNotify(int p_ConnId, char* p_ChatId, char* p_MsgId, char* p_SenderId, char* p_Text, int p_FromMe, char* p_QuotedId, char* p_FileId, char* p_FilePath, int p_FileStatus, int p_TimeSent, int p_IsRead, int p_IsEdited, char* p_QuotedText);
-// extern void WmNewStatusNotify(int p_ConnId, char* p_UserId, int p_IsOnline, int p_TimeSeen);
+// extern void WmNewStatusNotify(int p_ConnId, char* p_UserId, char* p_AliasId, int p_IsOnline, int p_TimeSeen);
 // extern void WmNewTypingNotify(int p_ConnId, char* p_ChatId, char* p_UserId, int p_IsTyping);
 // extern void WmNewMessageStatusNotify(int p_ConnId, char* p_ChatId, char* p_MsgId, int p_IsRead);
 // extern void WmMessageReceipt(int connId, char* chatId, char* msgId, char* userId, long long delivered, long long read);
@@ -179,8 +179,8 @@ func CWmNewMessagesWithQuote(connId int, chatId string, msgId string, senderId s
 	C.WmNewMessagesNotify(C.int(connId), C.CString(chatId), C.CString(msgId), C.CString(senderId), C.CString(text), C.int(fromMe), C.CString(quotedId), C.CString(fileId), C.CString(filePath), C.int(fileStatus), C.int(timeSent), C.int(isRead), C.int(isEdited), C.CString(quote))
 }
 
-func CWmNewStatusNotify(connId int, userId string, isOnline int, timeSeen int) {
-	C.WmNewStatusNotify(C.int(connId), C.CString(userId), C.int(isOnline), C.int(timeSeen))
+func CWmNewStatusNotify(connId int, userId string, aliasId string, isOnline int, timeSeen int) {
+	C.WmNewStatusNotify(C.int(connId), C.CString(userId), C.CString(aliasId), C.int(isOnline), C.int(timeSeen))
 }
 
 func CWmNewTypingNotify(connId int, chatId string, userId string, isTyping int) {

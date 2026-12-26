@@ -815,6 +815,57 @@ int main(int argc, char* argv[])
   }
 
   {
+    const std::string wa = "WhatsAppMd_test", alias = "1001@lid", hidden = "1002@lid";
+    const std::string pn = "15550000001@s.whatsapp.net";
+    {
+      PresencePoller previous;
+      assert(previous.Init(dir, 11));
+      previous.Tick(kBase, kBase + kWallOffset, wa, {hidden}, 1000, 1000, 1000, true);
+      previous.Tick(kBase + 1000, kBase + kWallOffset + 1000, wa, {hidden}, 1000, 1000, 1000, true);
+      previous.Shutdown();
+    }
+
+    PresencePoller poller;
+    assert(poller.Init(dir, 11));
+    auto tick = [&](int64_t t, bool canObserve) {
+      return poller.Tick(kBase + t, kBase + kWallOffset + t, wa, {hidden, alias},
+                         1000, 1000, 0, canObserve, 10000);
+    };
+    tick(2000, false);
+    assert(!Contains(tick(4000, false), hidden));
+    assert(Contains(tick(5000, true), hidden));
+
+    // A response with no last seen does not clear the persisted hidden mark.
+    poller.RecordStatus(kBase + 5000, kBase + kWallOffset + 5000, wa, hidden, false, -1, false);
+    poller.RefreshSubscriptions(wa);
+    for (int64_t t = 6000; t <= 12000; t += 1000)
+      assert(!Contains(tick(t, true), hidden));
+    bool retried = false;
+    for (int64_t t = 13000; t <= 17000; t += 1000)
+      retried |= Contains(tick(t, true), hidden);
+    assert(retried);
+    poller.RecordStatus(kBase + 17000, kBase + kWallOffset + 17000, wa, hidden, true, -1, false);
+    bool recovered = false;
+    for (int64_t t = 18000; t <= 24000; t += 1000)
+      recovered |= Contains(tick(t, true), hidden);
+    assert(recovered);
+
+    // A LID candidate can receive PN status before selection learns the
+    // alias. Repeated observations from both addresses share one history ID.
+    poller.RecordStatus(kBase + 25000, kBase + kWallOffset + 25000, wa, pn, true, -1, false, alias);
+    poller.RecordStatus(kBase + 26000, kBase + kWallOffset + 26000, wa, pn, true, -1, false, alias);
+    poller.RecordStatus(kBase + 26000, kBase + kWallOffset + 26000, wa, "15550000002@s.whatsapp.net", true, -1, false, "1003@lid");
+    poller.RecordHeartbeat(kBase + 27000, kBase + kWallOffset + 27000, wa, pn, 1000);
+    poller.Shutdown();
+    const auto history = ReadFile(dir + "/history." + Hex(wa) + ".jsonl");
+    assert(CountOccurrences(history, "\"mark\":\"hidden\"") == 1);
+    assert(CountOccurrences(history, "\"u\":\"" + pn + "\"") == 2); // one sample, one heartbeat
+    assert(CountOccurrences(history, "\"hb\":1") == 1);
+    assert(history.find(alias) == std::string::npos);
+    assert(history.find("15550000002@s.whatsapp.net") == std::string::npos);
+  }
+
+  {
     // State fields with tabs/newlines in both profile and user ids survive
     // a reload, and polling continues beyond the detection window (proving
     // the observation really was restored, not just re-registered).
