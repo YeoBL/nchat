@@ -1806,10 +1806,7 @@ def cmd_current(args):
             return
         except TerminalLost:
             terminal_gone()
-        except curses.error as error:
-            if isinstance(error.__context__, TerminalLost):
-                terminal_gone()  # Restoring a vanished terminal can fail too.
-                return
+        except curses.error:
             sys.exit('This terminal could not open the status screen. Use nchat-presence current --plain.')
 
 
@@ -1825,10 +1822,16 @@ def run_screen(function, *args):
         stdscr.keypad(True)
         return function(stdscr, *args)
     finally:
-        stdscr.keypad(False)
-        curses.echo()
-        curses.nocbreak()
-        curses.endwin()
+        # A vanished terminal can fail at any step. Restore everything that
+        # still works and let any exception from the viewer propagate.
+        with contextlib.suppress(curses.error):
+            stdscr.keypad(False)
+        with contextlib.suppress(curses.error):
+            curses.echo()
+        with contextlib.suppress(curses.error):
+            curses.nocbreak()
+        with contextlib.suppress(curses.error):
+            curses.endwin()
 
 
 def terminal_gone():

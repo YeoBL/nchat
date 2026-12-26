@@ -36,6 +36,35 @@ def check(condition, message):
         raise AssertionError(message)
 
 
+def teardown_check():
+    """A failed terminal restoration step must not mask the viewer error."""
+    error = ValueError('synthetic viewer failure')
+    window = Window([], 80)
+    for failed in ('keypad', 'echo', 'nocbreak', 'endwin'):
+        calls = []
+
+        def record(name):
+            calls.append(name)
+            if name == failed:
+                raise curses.error('synthetic restoration failure')
+
+        def fail(_):
+            raise error
+
+        with patch.object(window, 'keypad', side_effect=lambda enabled: None if enabled else record('keypad')), \
+             patch.object(curses, 'initscr', return_value=window), patch.object(curses, 'noecho'), \
+             patch.object(curses, 'cbreak'), patch.object(curses, 'echo', side_effect=lambda: record('echo')), \
+             patch.object(curses, 'nocbreak', side_effect=lambda: record('nocbreak')), \
+             patch.object(curses, 'endwin', side_effect=lambda: record('endwin')):
+            try:
+                app.run_screen(fail)
+            except ValueError as original:
+                check(original is error, 'Restoration replaced the viewer exception')
+            else:
+                check(False, 'Restoration swallowed the viewer exception')
+        check(calls == ['keypad', 'echo', 'nocbreak', 'endwin'], 'Restoration skipped a step: %r' % calls)
+
+
 class Clock:
     """A monotonic clock the key script can move forward."""
     def __init__(self): self.value = 1000.0
@@ -524,6 +553,7 @@ def terminal_live_check():
             os.close(master)
 
 
+teardown_check()
 with tempfile.TemporaryDirectory(prefix='nchat-current-ui-') as temporary:
     root = Path(temporary)
     directory = root / 'presence'
