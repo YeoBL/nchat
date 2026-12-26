@@ -808,7 +808,7 @@ final class UnreadPopoverController: NSViewController, NSTextViewDelegate {
         receiptNote.textColor = .secondaryLabelColor
         receiptNote.lineBreakMode = .byTruncatingTail
         receiptNote.toolTip = "Opening chats here never marks them read. Only Mark as read and ⌃⌘↩ send receipts."
-        header.addSubview(receiptNote)
+        receiptNote.alignment = .center
         options.isBordered = false
         options.addItem(withTitle: "")
         options.item(at: 0)?.image = NSImage(systemSymbolName: "ellipsis", accessibilityDescription: "Options")
@@ -894,8 +894,7 @@ final class UnreadPopoverController: NSViewController, NSTextViewDelegate {
         backButton.isHidden = expanded.isEmpty
         header.frame = NSRect(x: 0, y: 0, width: width, height: top)
         backButton.frame = NSRect(x: 10, y: 7, width: 88, height: 30)
-        heading.frame = NSRect(x: expanded.isEmpty ? 18 : 110, y: 5, width: expanded.isEmpty ? width - 100 : width - 192, height: 18)
-        receiptNote.frame = NSRect(x: heading.frame.minX, y: 24, width: heading.frame.width, height: 15)
+        heading.frame = NSRect(x: expanded.isEmpty ? 18 : 110, y: 14, width: expanded.isEmpty ? width - 100 : width - 192, height: 20)
         heading.stringValue = state.syncOffline ? "Unread · offline" : (state.error == nil ? "Unread · \(state.total)" : "Unread · unavailable")
         options.frame = NSRect(x: width - 77, y: 7, width: 32, height: 30)
         closeButton.frame = NSRect(x: width - 40, y: 7, width: 30, height: 30)
@@ -1158,6 +1157,7 @@ final class UnreadPopoverController: NSViewController, NSTextViewDelegate {
         // Favourites are pinned in their own group; newest first within each.
         let favourites = state.chats.filter { $0.isFavourite == true }
         let ordered = favourites + state.chats.filter { $0.isFavourite != true }
+        var showReceiptNote = state.error == nil && state.total > 0
         for (index, chat) in ordered.enumerated() {
             if !favourites.isEmpty && (index == 0 || index == favourites.count) {
                 y += label(index == 0 ? "★ Favourites" : "Other chats", x: 20, y: y + 6, width: width - 40,
@@ -1268,6 +1268,7 @@ final class UnreadPopoverController: NSViewController, NSTextViewDelegate {
                         document.addSubview(card, positioned: .below, relativeTo: nil)
                     }
                 } else {
+                    showReceiptNote = false
                     y += label(errors[chat.key] ?? "Loading unread messages…", x: 60, y: y + 8, width: width - 85, secondary: true, lines: 2) + 24
                 }
                 var actionsHeight: CGFloat = 0
@@ -1310,6 +1311,11 @@ final class UnreadPopoverController: NSViewController, NSTextViewDelegate {
             resume.action = #selector(beginReply(_:))
             document.addSubview(resume)
             y += 38
+        }
+        if showReceiptNote {
+            receiptNote.frame = NSRect(x: 16, y: y, width: width - 32, height: 15)
+            document.addSubview(receiptNote)
+            y = receiptNote.frame.maxY
         }
         y += 8
         document.frame = NSRect(x: 0, y: 0, width: width, height: y)
@@ -3198,22 +3204,44 @@ func selfTest() throws {
     print("PASS: relative ages refresh in place (now → 5m → 3h → 2d) without rebuilding the list or disturbing the composer, its draft, selection or focus")
     do {
         let ui = UnreadPopoverController()
-        for (state, expand) in [(demoSnapshot(), false), (demoSnapshot(), true), (Snapshot(chats: demoSnapshot().chats, syncOffline: true), true),
-                                (Snapshot(error: "busy"), false)] {
+        let cached = Snapshot(chats: [chat], syncOffline: true)
+        func checkLayout(_ state: Snapshot, expanded: Bool = false, showsNote: Bool) {
             ui.state = state
-            ui.expanded = expand ? [state.chats[0].key] : []
+            ui.expanded = expanded ? [chat.key] : []
             ui.rebuild()
             ui.view.layoutSubtreeIfNeeded()
+            assert(ui.header.frame.height == 46 && ui.heading.frame.minY == 14 && ui.heading.frame.height == 20)
+            assert(ui.header.subviews.compactMap { $0 as? NSTextField } == [ui.heading])
+            assert(ui.heading.frame.maxX <= ui.options.frame.minX && (!expanded || ui.heading.frame.minX >= ui.backButton.frame.maxX))
+            assert(ui.targetContentSize.height == min(ui.maxHeight, ui.header.frame.height + ui.document.frame.height))
             let note = ui.receiptNote
-            assert(note.superview === ui.header && note.stringValue == "Previewing sends no read receipts" && !note.isHidden)
-            assert(note.frame.minY >= ui.heading.frame.maxY && note.frame.maxY <= ui.headerRule.frame.minY)
-            assert(note.frame.maxX <= ui.options.frame.minX && (!expand || note.frame.minX >= ui.backButton.frame.maxX))
-            assert(note.font!.pointSize < ui.heading.font!.pointSize)
+            guard showsNote else {
+                assert(note.superview == nil)
+                return
+            }
+            assert(note.superview === ui.document && note.stringValue == "Previewing sends no read receipts" && !note.isHidden)
+            assert(ui.document.subviews.allSatisfy { $0 === note || $0.frame.maxY <= note.frame.minY })
+            assert(note.frame.maxY + 8 == ui.document.frame.height)
+            assert(note.alignment == .center && note.frame.midX == ui.document.bounds.midX)
+            assert(note.font!.pointSize < ui.heading.font!.pointSize && note.textColor == .secondaryLabelColor)
             let needed = ceil((note.stringValue as NSString).size(withAttributes: [.font: note.font!]).width)
             assert(note.frame.width >= needed) // Never truncated at the fixed popover width.
         }
+        checkLayout(fixture, showsNote: true)
+        checkLayout(Snapshot(), showsNote: false)
+        assert(ui.heading.stringValue == "Unread · 0")
+        checkLayout(Snapshot(error: "busy"), showsNote: false)
+        checkLayout(Snapshot(syncOffline: true), showsNote: false)
+        checkLayout(cached, showsNote: true)
+        checkLayout(fixture, expanded: true, showsNote: false) // Loading preview.
+        ui.errors[chat.key] = "Preview unavailable"
+        checkLayout(fixture, expanded: true, showsNote: false)
+        ui.errors.removeAll()
+        ui.previews[chat.key] = demoMessages()
+        checkLayout(fixture, expanded: true, showsNote: true)
+        checkLayout(cached, expanded: true, showsNote: true)
     }
-    print("PASS: header footnote \"Previewing sends no read receipts\" stays small, untruncated and clear of the back, options and close buttons in list, expanded, offline and error states")
+    print("PASS: single-line header and centred read-receipt caption below unread chats, including cached rows, omitted when empty, loading or unavailable")
     print("PASS: favourites pinned under \"★ Favourites\" then \"Other chats\", newest first in each; headings omitted when empty or when there are no favourites; ★ beside the name and \"Favourite\" in the VoiceOver label")
     var closed = false
     controller.onClose = { closed = true }
@@ -3852,6 +3880,7 @@ func renderUITests(_ directory: String) throws {
     controller.textDidChange(Notification(name: NSText.didChangeNotification))
     try save("7-reply-composer")
     controller.closeComposer()
+    controller.drafts.removeAll()
     controller.expanded.removeAll()
     controller.state = Snapshot()
     try save("8-empty")
@@ -3861,7 +3890,6 @@ func renderUITests(_ directory: String) throws {
     try save("9a-offline-empty")
     controller.state = Snapshot(chats: [chat], syncOffline: true)
     try save("9b-offline-cached")
-    controller.drafts.removeAll()
     controller.state = Snapshot(chats: [chat])
     controller.expanded = [chat.key]
     controller.previews[chat.key] = [PreviewMessage(sender: "Jamie", text: "You can sign up for student discounts with your university email. Check the offers throughout the year before buying a new laptop. Some shops run special promotions at the start of term, so it may be worth waiting until you have compared the available prices.", time: Int64(Date().timeIntervalSince1970 * 1000), attachment: true, image: image)]
@@ -4002,6 +4030,7 @@ func testPopoverLayout() {
         settle("long preview at \(height)")
         controller.scroll.contentView.scroll(to: NSPoint(x: 0, y: controller.document.frame.height - controller.scroll.contentView.bounds.height))
         settle("scrolled to bottom at \(height)")
+        precondition(controller.document.visibleRect.contains(controller.receiptNote.frame), "Caption clipped at end of list")
     }
     controller.previews[chat.key] = demoMessages()
     controller.rebuild()

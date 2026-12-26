@@ -311,8 +311,13 @@ contacts any service.
 ## Menu-bar unread widget
 
 The widget pins ★ favourites above other chats, newest first within each group.
-Its tooltip starts with the icon colour and its meaning; relative ages update
-while the popover is open. **Previewing sends no read receipts**.
+Its tooltip starts with the icon colour and its meaning. Relative ages update
+while the popover is open. The single-line header shows the unread count,
+**offline** or **unavailable**.
+
+The caption **Previewing sends no read receipts** appears below the last
+unread chat, even when only cached chats are available offline. It stays
+hidden when the list is empty or a preview is loading or unavailable.
 
 Expand a chat to use **Message…** or **Mark as read…**. Mark as read asks for
 confirmation, sends read receipts even when nchat's F7 receipts are off, and
