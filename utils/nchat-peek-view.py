@@ -331,9 +331,71 @@ def set_escdelay():
             curses.set_escdelay(50)
 
 
-def viewer(win, title, messages, sizes):
+MIN_COLUMNS, MIN_ROWS = 40, 10
+
+
+def footer_keys(back='Back'):
+    end = 'F1 Help · Esc/q ' + back
+    return ['↑↓ Scroll · PgUp/PgDn Page · g/G Oldest/newest · / Find · n/N Next/prev · d Download · ' + end,
+            '↑↓ Scroll · / Find · n/N Next/prev · d Download · ' + end,
+            '↑↓ Scroll · / Find · d Download · ' + end,
+            '/ Find · ' + end,
+            end]
+
+
+def footer_text(width, note='', back='Back'):
+    """Footer for `width` columns: keys shrink, but Help and Back always stay."""
+    width = max(1, width - 1)
+    choices = footer_keys(back)
+    if not note:
+        return next((keys for keys in choices if text_width(keys) <= width), choices[-1])
+    for keys in choices:
+        if text_width(note) + 2 + text_width(keys) <= width:
+            return note + ' ' * (width - text_width(note) - text_width(keys)) + keys
+    keys = choices[-1]
+    return clip(note, max(0, width - 2 - text_width(keys)), '…') + '  ' + keys
+
+
+HELP_KEYS = [
+    ('↑ ↓  j k', 'Scroll one line'),
+    ('PgUp PgDn  b Space', 'Scroll one page'),
+    ('g  Home', 'Oldest message'),
+    ('G  End  F9', 'Newest message'),
+    ('/', 'Find in this chat; the last search is filled in'),
+    ('n  N', 'Next (newer) / previous (older) match'),
+    ('d', 'Download the image in view through nchat; it carries on if you go back'),
+    ('F1  ?', 'Show or close this help'),
+    ('Esc  q', '{back}'),
+    ('Ctrl-C', 'Quit nchat-peek'),
+]
+
+
+def help_lines(width, back='Back'):
+    """Help overlay text, wrapped for `width` columns."""
+    width = max(1, width - 1)
+    back_text = 'Back to the chat list' if back == 'Back' else 'Quit nchat-peek'
+    heading = 'nchat-peek keys · ' + READ_ONLY
+    out = [heading] if text_width(heading) <= width else ['nchat-peek keys', READ_ONLY]
+    out += [
+            *wrap('Reading here never opens the chat in nchat, marks it read or sends receipts.', width), '']
+    column = 20 if width >= 56 else 0
+    for keys, text in HELP_KEYS:
+        text = text.format(back=back_text)
+        if column:
+            for n, line in enumerate(wrap(text, width - column)):
+                out.append((keys if n == 0 else '').ljust(column) + line)
+        else:
+            out.append(keys)
+            out.extend('    ' + line for line in wrap(text, width - 4))
+    if back == 'Back':
+        out += ['', *wrap('Chat list: type to search · Enter Open · Esc Quit', width)]
+    return out
+
+
+def viewer(win, title, messages, sizes, back='Back'):
     set_escdelay()
-    curses.curs_set(0)
+    with contextlib.suppress(curses.error):
+        curses.curs_set(0)
     curses.start_color()
     curses.init_pair(1, curses.COLOR_WHITE, curses.COLOR_BLACK)
     win.bkgd(' ', curses.color_pair(1))
@@ -342,7 +404,8 @@ def viewer(win, title, messages, sizes):
     rows, cols = win.getmaxyx()
     lines, images = layout(messages, sizes, cols, rows, cell_ratio())
     top = max(0, len(lines) - max(1, rows-2))
-    query, note = '', ''
+    mode = 'read'  # or 'help' or 'find'
+    query, entered, note = '', '', ''
     dirty, shown, pending = True, False, []
     due = 0
     downloads = {}
@@ -350,6 +413,7 @@ def viewer(win, title, messages, sizes):
     while True:
         rows, cols = win.getmaxyx()
         page = max(1, rows-2)
+        small = rows < MIN_ROWS or cols < MIN_COLUMNS
         now = time.monotonic()
         if downloads and now-last_download_poll >= 0.5:
             last_download_poll = now
@@ -388,17 +452,44 @@ def viewer(win, title, messages, sizes):
             render_images([])
             shown = False
             win.erase()
-            put(win, 0, title_text(*title, cols), curses.A_REVERSE)
             pending = []
             top = max(0, min(top, max(0, len(lines)-page)))
-            for y, line in enumerate(lines[top:top+page], 1):
-                if y < rows-1:
-                    put(win, y, line)
-            for start, path, w, h in images:
-                if top <= start and start+h <= top+page:
-                    pending.append((path, 0, start-top+1, w, h))
-                    put(win, start-top+1, ' ' * min(cols-1, w))
-            put(win, rows-1, note or '↑↓/j k scroll | PgUp/PgDn | g/G | / search | n/N | d download | q exit', curses.A_REVERSE)
+            cursor = None
+            if small:
+                put(win, 0, 'Enlarge terminal · Esc ' + back, curses.A_REVERSE)
+            elif mode == 'help':
+                for y, line in enumerate(help_lines(cols, back)[:rows-1]):
+                    put(win, y, line, curses.A_BOLD if line.startswith('nchat-peek keys') else 0)
+                put(win, rows-1, 'Esc/q/F1/? Close help', curses.A_REVERSE)
+            else:
+                put(win, 0, title_text(*title, cols), curses.A_REVERSE)
+                for y, line in enumerate(lines[top:top+page], 1):
+                    if y < rows-1:
+                        put(win, y, line)
+                for start, path, w, h in images:
+                    if top <= start and start+h <= top+page:
+                        pending.append((path, 0, start-top+1, w, h))
+                        put(win, start-top+1, ' ' * min(cols-1, w))
+                if mode == 'find':
+                    prompt = 'Find: '
+                    hint = '  Enter Find · Esc Cancel'
+                    room = cols - 1 - text_width(prompt) - 1
+                    if text_width(prompt + entered + hint) <= cols - 1:
+                        room -= text_width(hint)
+                    shown_query = entered
+                    while text_width(shown_query) > room and shown_query:
+                        shown_query = shown_query[1:]
+                    line = prompt + shown_query
+                    cursor = text_width(line)
+                    if text_width(line + ' ' + hint) <= cols - 1:
+                        line += ' ' * (cols - 1 - text_width(line) - text_width(hint)) + hint
+                    put(win, rows-1, line, curses.A_REVERSE)
+                else:
+                    put(win, rows-1, footer_text(cols, note, back), curses.A_REVERSE)
+            with contextlib.suppress(curses.error):
+                curses.curs_set(1 if cursor is not None else 0)
+                if cursor is not None:
+                    win.move(rows-1, min(cursor, cols-1))
             win.refresh()
             due = time.monotonic() + 0.5
             dirty = False
@@ -409,21 +500,53 @@ def viewer(win, title, messages, sizes):
             key = win.get_wch()
         except curses.error:
             continue
-        note = ''
-        action = key_action(key)
-        if action == 'quit':
-            raise KeyboardInterrupt
-        if action == 'back':
-            # Requests already queued stay with nchat, which finishes them in
-            # the background; the next preview of this chat shows the image.
-            # The "Downloading" notes belong to this view and end with it.
-            return
+        dirty = True
         if key == curses.KEY_RESIZE:
             at_end = top+page >= len(lines)
             lines, images = layout(messages, sizes, *reversed(win.getmaxyx()), cell_ratio())
             if at_end:
                 top = max(0, len(lines)-max(1, win.getmaxyx()[0]-2))
-        elif action == 'up':
+            continue
+        if key == '\\x03':
+            raise KeyboardInterrupt
+        if small:
+            # Only resizing or leaving work until the terminal is big enough.
+            if key_action(key) == 'back':
+                return
+            continue
+        if mode == 'help':
+            if key in ('q', '\\x1b', '?', curses.KEY_F1):
+                mode = 'read'
+            continue
+        if mode == 'find':
+            if key in ('\\n', '\\r', curses.KEY_ENTER):
+                mode, query = 'read', entered
+                key = 'n'
+            elif key == '\\x1b':
+                mode = 'read'
+                continue
+            elif key in ('\\x7f', '\\b', curses.KEY_BACKSPACE):
+                entered = entered[:-1]
+                continue
+            elif key == '\\x15':  # Ctrl-U clears the prompt
+                entered = ''
+                continue
+            elif isinstance(key, str) and key.isprintable() and len(entered) < 200:
+                entered += key
+                continue
+            else:
+                continue
+        note = ''
+        action = key_action(key)
+        if key in ('?', curses.KEY_F1):
+            mode = 'help'
+            continue
+        if action == 'back':
+            # Requests already queued stay with nchat, which finishes them in
+            # the background; the next preview of this chat shows the image.
+            # The "Downloading" notes belong to this view and end with it.
+            return
+        if action == 'up':
             top -= 1
         elif action == 'down':
             top += 1
@@ -459,29 +582,7 @@ def viewer(win, title, messages, sizes):
                 except (ValueError, OSError, sqlite3.Error) as error:
                     note = str(error)
         elif action == 'find':
-            render_images([])
-            entered = ''
-            while True:
-                win.move(rows-1, 0)
-                win.clrtoeol()
-                put(win, rows-1, '/' + entered, curses.A_REVERSE)
-                win.refresh()
-                try:
-                    ch = win.get_wch()
-                except curses.error:
-                    continue
-                if ch in ('\n', '\r', curses.KEY_ENTER):
-                    query = entered
-                    key = 'n'
-                    break
-                if ch in ('\x1b', '\x03', curses.KEY_RESIZE):
-                    if ch == curses.KEY_RESIZE:
-                        lines, images = layout(messages, sizes, *reversed(win.getmaxyx()), cell_ratio())
-                    break
-                if ch in ('\x7f', '\b', curses.KEY_BACKSPACE):
-                    entered = entered[:-1]
-                elif isinstance(ch, str) and ch.isprintable():
-                    entered += ch
+            mode, entered = 'find', query
         if key in ('n', 'N') and query:
             matches = [i for i, line in enumerate(lines) if query.casefold() in line.casefold()]
             candidates = [i for i in matches if (i > top if key == 'n' else i < top)]
@@ -489,7 +590,6 @@ def viewer(win, title, messages, sizes):
                 top = (candidates[0] if candidates else matches[0]) if key == 'n' else (candidates[-1] if candidates else matches[-1])
             else:
                 note = 'No match: ' + query
-        dirty = True
 
 
 def open_cache(database):
@@ -741,13 +841,13 @@ def clear_images():
                            timeout=2, check=False)
 
 
-def show(title, messages):
+def show(title, messages, back='Back'):
     paths = [path for m in messages if (path := inline_image_path(m))]
     if paths:
         print('Loading cached images…', flush=True)
     sizes = dimensions(paths)
     try:
-        curses.wrapper(viewer, title, messages, sizes)
+        curses.wrapper(viewer, title, messages, sizes, back)
     finally:
         clear_images()
 
@@ -818,6 +918,33 @@ def labels_self_test():
                         {'service':'Telegram','name':'Empty','timeSent':0}], now)
     assert rows == ['0\tWhatsApp …1234   7 Dec 09:05  Group name', '1\tTelegram         1 Mar 2025   Old',
                     '2\tTelegram        No messages   Empty']
+
+
+def footer_self_test():
+    seen = set()
+    for width in range(MIN_COLUMNS, 220):
+        text = footer_text(width)
+        assert text_width(text) <= width - 1 and text.endswith('F1 Help · Esc/q Back'), (width, text)
+        seen.add(text)
+        noted = footer_text(width, 'Match 3/12 · wrapped')
+        assert text_width(noted) <= width - 1 and noted.endswith('F1 Help · Esc/q Back'), (width, noted)
+        assert noted.startswith('Match 3') or width < 46, (width, noted)
+    assert seen == set(footer_keys()[:-1]), seen
+    assert footer_text(25) == 'F1 Help · Esc/q Back'
+    assert footer_text(100) == '↑↓ Scroll · / Find · n/N Next/prev · d Download · F1 Help · Esc/q Back'
+    assert footer_text(60) == '↑↓ Scroll · / Find · d Download · F1 Help · Esc/q Back'
+    assert footer_text(40) == '/ Find · F1 Help · Esc/q Back'
+    assert footer_text(80, 'No match: zzz') == 'No match: zzz' + ' ' * 12 + '↑↓ Scroll · / Find · d Download · F1 Help · Esc/q Back'
+    long_note = footer_text(40, 'Start the updated nchat with the same configuration directory')
+    assert long_note.endswith('…  F1 Help · Esc/q Back') and text_width(long_note) == 39
+    assert footer_text(60, back='Quit').endswith('Esc/q Quit')
+    for width in (MIN_COLUMNS, 60, 100, 216):
+        lines = help_lines(width)
+        assert all(text_width(line) <= width - 1 for line in lines), width
+        text = '\n'.join(lines)
+        for needed in ('F9', 'F1', 'Esc', 'Ctrl-C', 'n  N', 'PgUp', 'Back to the chat list', READ_ONLY):
+            assert needed in text, (width, needed)
+    assert 'Quit nchat-peek' in '\n'.join(help_lines(80, 'Quit')) and 'Chat list' not in '\n'.join(help_lines(80, 'Quit'))
 
 
 def self_test():
@@ -961,6 +1088,7 @@ def self_test():
             raise AssertionError('An unprotected queue must be rejected')
     round_trip_self_test()
     labels_self_test()
+    footer_self_test()
     print('nchat-peek self-test passed (synthetic data only; view-once cached/uncached/legacy previews and downloads hidden)')
 
 
@@ -991,7 +1119,7 @@ def main():
         next(f)  # previous pager instructions
         next(f)  # blank line
         messages = [json.loads(line) for line in f if line.strip()]
-    show(title, messages)
+    show(title, messages, back='Quit')
 
 
 if __name__ == '__main__':
