@@ -559,12 +559,15 @@ func markReadPrompt(_ chat: UnreadChat) -> String {
         "This sends read receipts, even with receipts off in nchat."
 }
 
-enum SendMode { case send, sendAndMarkRead }
+enum SendMode { case send, sendAndDismiss, sendAndMarkRead }
 
 enum AfterSend {
     case markRead(UnreadChat)
-    case skipRead(String)
+    case dismiss(UnreadChat)
+    case note(String) // The follow-up was skipped; explain why after the send.
 }
+
+let composerHint = "⌘↩ Send · ⌥⌘↩ Send and dismiss · ⌃⌘↩ Send and mark read"
 
 final class PollButton: NSButton {
     var chat: UnreadChat?
@@ -641,10 +644,12 @@ class ReplyTextView: NSTextView {
         }
         guard window?.firstResponder === self, event.type == .keyDown,
               event.keyCode == 36 || event.keyCode == 76,
-              modifiers == [.command] || modifiers == [.command, .control] else {
+              modifiers == [.command] || modifiers == [.command, .control] || modifiers == [.command, .option] else {
             return super.performKeyEquivalent(with: event)
         }
-        if !event.isARepeat { onSubmit?(modifiers.contains(.control) ? .sendAndMarkRead : .send) }
+        if !event.isARepeat {
+            onSubmit?(modifiers.contains(.control) ? .sendAndMarkRead : modifiers.contains(.option) ? .sendAndDismiss : .send)
+        }
         return true
     }
 }
@@ -766,14 +771,16 @@ final class UnreadPopoverController: NSViewController, NSTextViewDelegate {
         replyField.textContainer?.widthTracksTextView = true
         replyField.delegate = self
         replyField.allowsUndo = true
-        replyField.setAccessibilityLabel("Message text. Command Return sends; Control Command Return sends and marks as read.")
+        replyField.setAccessibilityLabel("Message text. Command Return sends; Option Command Return sends and dismisses; Control Command Return sends and marks as read.")
         replyField.onSubmit = { [weak self] mode in self?.submitReply(mode) }
         replyScroll.documentView = replyField
         composer.addSubview(replyScroll)
         sendButton.bezelStyle = .rounded
         sendButton.target = self
         sendButton.action = #selector(sendReply)
-        sendButton.toolTip = "Send (⌘Enter). Send and mark as read: ⌃⌘Enter."
+        sendButton.toolTip = "Send (⌘↩). Send and dismiss: ⌥⌘↩. Send and mark read: ⌃⌘↩."
+        sendButton.setAccessibilityLabel("Send message")
+        sendButton.setAccessibilityHelp("Command Return sends; Option Command Return sends and dismisses; Control Command Return sends and marks as read.")
         composer.addSubview(sendButton)
         replyStatus.font = .systemFont(ofSize: 11)
         replyStatus.textColor = .secondaryLabelColor
@@ -1384,7 +1391,7 @@ final class UnreadPopoverController: NSViewController, NSTextViewDelegate {
         sendButton.isEnabled = !busy && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
             text.utf16.count <= 4000 && unconfirmedTexts[chat.key] != text
         replyStatus.stringValue = text.utf16.count > 4000 ? "Message is too long (maximum 4,000 characters)." :
-            (sendStatuses[chat.key] ?? "⌘Enter: Send · ⌃⌘Enter: Send and mark as read")
+            (sendStatuses[chat.key] ?? composerHint)
     }
 
     @objc func closeComposer() {
@@ -1401,17 +1408,19 @@ final class UnreadPopoverController: NSViewController, NSTextViewDelegate {
         guard let chat = replyChat, sendButton.isEnabled else { return }
         saveDraft()
         afterSend.removeValue(forKey: chat.key)
-        if mode == .sendAndMarkRead {
-            // The composer can outlive multiple unread-list refreshes. Capture
-            // the visible notification snapshot now, not when the composer was
-            // opened or after a delayed send acknowledgement (which could cover
-            // new arrivals). A resumed draft whose chat is no longer listed
-            // has nothing current to mark: send only.
-            if let current = state.chats.first(where: { $0.key == chat.key }) {
-                afterSend[chat.key] = current.messageIDs.count > markReadLimit ? .skipRead(markReadLimitText) : .markRead(current)
-            } else {
-                afterSend[chat.key] = .skipRead("this chat is no longer in the unread list.")
-            }
+        // The composer can outlive multiple unread-list refreshes. Capture
+        // the visible notification snapshot now, not when the composer was
+        // opened or after a delayed send acknowledgement (which could cover
+        // new arrivals). A resumed draft whose chat is no longer listed has
+        // nothing current to mark or dismiss: send only.
+        let current = state.chats.first { $0.key == chat.key }
+        switch (mode, current) {
+        case (.send, _): break
+        case (.sendAndMarkRead, nil): afterSend[chat.key] = .note("Not marked as read: this chat is no longer in the unread list.")
+        case (.sendAndDismiss, nil): afterSend[chat.key] = .note("Nothing dismissed: this chat is no longer in the unread list.")
+        case (.sendAndMarkRead, let target?):
+            afterSend[chat.key] = target.messageIDs.count > markReadLimit ? .note("Not marked as read: " + markReadLimitText) : .markRead(target)
+        case (.sendAndDismiss, let target?): afterSend[chat.key] = .dismiss(target)
         }
         sending.insert(chat.key)
         updateComposer()
@@ -1421,8 +1430,13 @@ final class UnreadPopoverController: NSViewController, NSTextViewDelegate {
     func completeReply(_ chat: UnreadChat, text: String, outcome: ReplyOutcome) {
         sending.remove(chat.key)
         let next = afterSend.removeValue(forKey: chat.key)
-        let readSuffix = next == nil ? "" : " Nothing was marked as read."
-        var readTarget: UnreadChat?
+        let followUpSuffix: String
+        switch next {
+        case .markRead?: followUpSuffix = " Nothing was marked as read."
+        case .dismiss?: followUpSuffix = " Nothing was dismissed."
+        default: followUpSuffix = ""
+        }
+        var readTarget: UnreadChat?, dismissTarget: UnreadChat?
         switch outcome {
         case .accepted:
             sendStatuses[chat.key] = "Submitted to \(chat.service)."
@@ -1435,19 +1449,24 @@ final class UnreadPopoverController: NSViewController, NSTextViewDelegate {
                 sendStatuses[chat.key] = "Submitted to \(chat.service). Marking as read…"
                 readAfterSend.insert(chat.key)
                 readTarget = target
-            case .skipRead(let reason)?:
-                sendStatuses[chat.key] = "Submitted to \(chat.service). Not marked as read: \(reason)"
+            case .dismiss(let target)?:
+                // Local only: the same receipt-free dismissal as the Dismiss button.
+                sendStatuses[chat.key] = "Submitted to \(chat.service). Dismissed from the widget."
+                dismissTarget = target
+            case .note(let note)?:
+                sendStatuses[chat.key] = "Submitted to \(chat.service). \(note)"
             case nil: break
             }
-        case .failed(let detail): sendStatuses[chat.key] = detail + readSuffix
+        case .failed(let detail): sendStatuses[chat.key] = detail + followUpSuffix
         case .unknown:
-            sendStatuses[chat.key] = "Send unconfirmed. Check the chat before resending." + readSuffix
+            sendStatuses[chat.key] = "Send unconfirmed. Check the chat before resending." + followUpSuffix
             unconfirmedTexts[chat.key] = text
         }
         updateComposer()
         // Failed or ambiguous sends preserve unread state; never retry a send
         // automatically just to complete the separate read action.
         if let target = readTarget { requestMarkRead(target) }
+        if let target = dismissTarget { onClear?(target) }
     }
 }
 
@@ -2651,7 +2670,7 @@ func selfTest() throws {
     print("PASS: reply box allows undo; ⌘Z/⇧⌘Z undo and redo typing, draft switches reset history; ⌘X/⌘V reach cut/paste; Edit menu has Undo, Redo, Cut, Copy, Paste and Select All via the responder chain")
     keyboardDraft()
     _ = key([.command, .shift])
-    _ = key([.command, .option])
+    _ = key([.command, .option, .shift])
     assert(keyboardSends == 0)
     assert(key([.command]))
     assert(key([.command])) // Busy: no duplicate send.
@@ -2700,6 +2719,42 @@ func selfTest() throws {
     assert(key([.command, .control]) && keyboardSends == 7)
     controller.completeReply(chat, text: "Keyboard draft 🐢", outcome: .accepted)
     assert(readTargets.count == 2 && controller.sendStatuses[chat.key] == "Submitted to Telegram. Not marked as read: " + markReadLimitText)
+    // ⌥⌘Return: send, then locally dismiss the send-time snapshot, never mark read.
+    var dismissTargets: [[String]] = []
+    controller.onClear = { dismissTargets.append($0.messageIDs) }
+    controller.state = fixture
+    keyboardDraft()
+    assert(key([.command, .option], repeated: true) && keyboardSends == 7)
+    assert(key([.command, .option]) && keyboardSends == 8)
+    var arrived = fixture
+    arrived.chats[1].messageIDs.append("arrived-after-shortcut")
+    controller.state = arrived
+    controller.completeReply(chat, text: "Keyboard draft 🐢", outcome: .failed("Synthetic failure"))
+    assert(dismissTargets.isEmpty && controller.sendStatuses[chat.key] == "Synthetic failure Nothing was dismissed.")
+    assert(key([.command, .option]) && keyboardSends == 9)
+    controller.completeReply(chat, text: "Keyboard draft 🐢", outcome: .unknown)
+    assert(dismissTargets.isEmpty)
+    controller.unconfirmedTexts.removeAll()
+    keyboardDraft()
+    controller.state = fixture
+    assert(key([.command, .option]) && keyboardSends == 10)
+    controller.state = arrived
+    controller.completeReply(chat, text: "Keyboard draft 🐢", outcome: .accepted)
+    assert(dismissTargets == [fixture.chats[1].messageIDs] && readTargets.count == 2) // Send-time IDs; no receipts.
+    assert(controller.sendStatuses[chat.key] == "Submitted to Telegram. Dismissed from the widget.")
+    controller.state = Snapshot()
+    keyboardDraft()
+    assert(key([.command, .option]) && keyboardSends == 11)
+    controller.completeReply(chat, text: "Keyboard draft 🐢", outcome: .accepted)
+    assert(dismissTargets.count == 1 && controller.sendStatuses[chat.key] ==
+        "Submitted to Telegram. Nothing dismissed: this chat is no longer in the unread list.")
+    controller.sendStatuses.removeAll()
+    controller.updateComposer()
+    assert(controller.replyStatus.stringValue == "⌘↩ Send · ⌥⌘↩ Send and dismiss · ⌃⌘↩ Send and mark read")
+    assert(controller.sendButton.toolTip == "Send (⌘↩). Send and dismiss: ⌥⌘↩. Send and mark read: ⌃⌘↩.")
+    assert(controller.replyField.accessibilityLabel()!.contains("Option Command Return sends and dismisses"))
+    print("PASS: ⌥⌘Return sends, then dismisses exactly the send-time snapshot locally after an accepted send (never on failure, ambiguity or repeat; send-only note when unlisted); hint, tooltip and VoiceOver label list all three shortcuts")
+    controller.onClear = nil
     controller.state = fixture
     controller.closeComposer()
     controller.readAccepted.removeAll()
