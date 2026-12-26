@@ -16,6 +16,12 @@ share an implementation commit. Checks below describe the final integrated
 build, not a claim that every reconstructed intermediate backend snapshot was
 independently runnable. The widget snapshots were independently compiled.
 
+## Menu-bar icon colour by service — 26 December 2026
+
+| Change | Access / effect | Implementation commit | Verification / limits |
+|---|---|---|---|
+| Widget icon shows which service the unreads come from | Automatic. Green means every unread chat is WhatsApp, blue means every one is Telegram, purple means both. Favourite unreads keep the amber icon. No unreads, offline and cache errors keep the plain icon. | [0f9d41a7](https://github.com/YeoBL/nchat/commit/0f9d41a7) | Widget build, self-tests and layout checks pass, including a new colour-mapping test. |
+
 ## Keyboard and interface overhaul — 26 December 2026
 
 From the panel-reviewed UX plan. Press F1 in nchat for every command and key. Settings are listed in `doc/custom-settings.md`.
