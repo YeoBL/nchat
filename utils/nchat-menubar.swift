@@ -512,6 +512,11 @@ func unreadStatusImage(_ state: Snapshot) -> NSImage? {
 
 final class FlippedView: NSView { override var isFlipped: Bool { true } }
 
+func relativeAge(_ latest: Int64, now: Date = Date()) -> String {
+    let age = max(0, Int(now.timeIntervalSince(messageDate(latest))))
+    return age < 60 ? "now" : age < 3600 ? "\(age / 60)m" : age < 86400 ? "\(age / 3600)h" : "\(age / 86400)d"
+}
+
 final class ImageButton: NSButton {
     var imageURL: URL?
     var cacheRoot = ""
@@ -700,6 +705,7 @@ final class UnreadPopoverController: NSViewController, NSTextViewDelegate {
     let backButton = NSButton(title: "", target: nil, action: nil)
     let header = FlippedView()
     let heading = NSTextField(labelWithString: "Unread")
+    let receiptNote = NSTextField(labelWithString: "Previewing sends no read receipts")
     let options = NSPopUpButton(frame: .zero, pullsDown: true)
     let closeButton = NSButton(title: "", target: nil, action: nil)
     let headerRule = NSBox()
@@ -754,6 +760,9 @@ final class UnreadPopoverController: NSViewController, NSTextViewDelegate {
     var width: CGFloat = 454
     var targetContentSize = NSSize(width: 454, height: 100)
     private var serviceIcons: [String: NSImage] = [:]
+    // Age labels are refreshed in place so a timer never rebuilds the list,
+    // which would disturb text selection or the composer.
+    private(set) var ageLabels: [(field: NSTextField, latest: Int64)] = []
 
     override func loadView() {
         view = FlippedView(frame: NSRect(x: 0, y: 0, width: width, height: 100))
@@ -767,6 +776,11 @@ final class UnreadPopoverController: NSViewController, NSTextViewDelegate {
         view.addSubview(header)
         heading.font = .systemFont(ofSize: 13, weight: .semibold)
         header.addSubview(heading)
+        receiptNote.font = .systemFont(ofSize: 10.5)
+        receiptNote.textColor = .secondaryLabelColor
+        receiptNote.lineBreakMode = .byTruncatingTail
+        receiptNote.toolTip = "Opening chats here never marks them read. Only Mark as read and ⌃⌘↩ send receipts."
+        header.addSubview(receiptNote)
         options.isBordered = false
         options.addItem(withTitle: "")
         options.item(at: 0)?.image = NSImage(systemSymbolName: "ellipsis", accessibilityDescription: "Options")
@@ -852,7 +866,8 @@ final class UnreadPopoverController: NSViewController, NSTextViewDelegate {
         backButton.isHidden = expanded.isEmpty
         header.frame = NSRect(x: 0, y: 0, width: width, height: top)
         backButton.frame = NSRect(x: 10, y: 7, width: 88, height: 30)
-        heading.frame = NSRect(x: expanded.isEmpty ? 18 : 110, y: 14, width: expanded.isEmpty ? width - 100 : width - 192, height: 20)
+        heading.frame = NSRect(x: expanded.isEmpty ? 18 : 110, y: 5, width: expanded.isEmpty ? width - 100 : width - 192, height: 18)
+        receiptNote.frame = NSRect(x: heading.frame.minX, y: 24, width: heading.frame.width, height: 15)
         heading.stringValue = state.syncOffline ? "Unread · offline" : (state.error == nil ? "Unread · \(state.total)" : "Unread · unavailable")
         options.frame = NSRect(x: width - 77, y: 7, width: 32, height: 30)
         closeButton.frame = NSRect(x: width - 40, y: 7, width: 30, height: 30)
@@ -1087,6 +1102,7 @@ final class UnreadPopoverController: NSViewController, NSTextViewDelegate {
         width = 454
         let offset = scroll.contentView.bounds.origin.y
         document.subviews.forEach { $0.removeFromSuperview() }
+        ageLabels.removeAll()
         var y: CGFloat = 8
         if state.syncOffline {
             y += label("nchat is not running", x: 20, y: y + 16, width: width - 40, size: 14, bold: true) + 28
@@ -1131,9 +1147,8 @@ final class UnreadPopoverController: NSViewController, NSTextViewDelegate {
                 button.addSubview(star)
             }
             label("\(chat.count) unread · \(chat.service)", x: 50, y: 32, width: width - 135, size: 12, secondary: true, parent: button)
-            let age = max(0, Int(Date().timeIntervalSince(messageDate(chat.latest))))
-            let ageText = age < 60 ? "now" : age < 3600 ? "\(age / 60)m" : age < 86400 ? "\(age / 3600)h" : "\(age / 86400)d"
-            label(ageText, x: width - 98, y: 28, width: 45, size: 12, secondary: true, parent: button)
+            label(relativeAge(chat.latest), x: width - 98, y: 28, width: 45, size: 12, secondary: true, parent: button)
+            if let age = button.subviews.last as? NSTextField { ageLabels.append((age, chat.latest)) }
             let chevron = NSImageView(frame: NSRect(x: width - 49, y: 26, width: 13, height: 13))
             chevron.image = NSImage(systemSymbolName: isExpanded ? "chevron.down" : "chevron.right", accessibilityDescription: nil)
             chevron.contentTintColor = .secondaryLabelColor
@@ -1334,6 +1349,13 @@ final class UnreadPopoverController: NSViewController, NSTextViewDelegate {
             dismissals[index].error = error
         } else { dismissals.remove(at: index) }
         rebuild()
+    }
+
+    func refreshAges(now: Date = Date()) {
+        for entry in ageLabels where entry.field.superview != nil {
+            let text = relativeAge(entry.latest, now: now)
+            if entry.field.stringValue != text { entry.field.stringValue = text }
+        }
     }
 
     func readStatus(_ chat: UnreadChat) -> String? {
@@ -1666,6 +1688,7 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private let sizer = PopoverSizer()
     private var outsideClickMonitor: Any?
     private var localClickMonitor: Any?
+    private var ageTimer: Timer?
     var replyTransport: (UnreadChat, String, String) -> ReplyOutcome = { chat, reference, text in
         WidgetReplyBridge.submit(cachePath: chat.cachePath, chatID: chat.id, referenceID: reference, text: text)
     }
@@ -1982,11 +2005,18 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             }
             return event
         }
+        ageTimer?.invalidate()
+        let ages = Timer(timeInterval: 30, repeats: true) { [weak self] _ in self?.content.refreshAges() }
+        ages.tolerance = 5
+        RunLoop.main.add(ages, forMode: .common)
+        ageTimer = ages
         recordUIState()
     }
 
     func popoverDidClose(_ notification: Notification) {
         stopDismissMonitors()
+        ageTimer?.invalidate()
+        ageTimer = nil
         collapseChats() // Every dismissal reopens at the chat list; closeComposer preserves drafts.
         recordUIState()
     }
@@ -2689,6 +2719,57 @@ func selfTest() throws {
         let ageLabel = longRow.subviews.compactMap { $0 as? NSTextField }.first { $0.frame.minX > 300 }!
         assert(longStar.frame.maxX < ageLabel.frame.minX) // Truncated name keeps its star visible.
     }
+    do {
+        let window = NSWindow(contentRect: NSRect(x: -2000, y: -2000, width: 454, height: 700),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        let ui = UnreadPopoverController()
+        window.contentView = ui.view
+        let now = Date()
+        let fresh = UnreadChat(id: "fresh", name: "Fresh", service: "WhatsApp", count: 1,
+                               latest: Int64(now.timeIntervalSince1970 * 1000) - 10_000, cachePath: "demo-wa", messageIDs: ["f"])
+        ui.state = Snapshot(chats: [fresh])
+        ui.expanded = [fresh.key]
+        ui.previews[fresh.key] = demoMessages()
+        ui.rebuild()
+        ui.beginReply(ui.document.subviews.compactMap { $0 as? ChatButton }.first { $0.title == "Message…" }!)
+        ui.replyField.string = "Half-typed draft"
+        ui.replyField.setSelectedRange(NSRange(location: 5, length: 5))
+        let ageField = ui.ageLabels[0].field
+        assert(ageField.stringValue == "now")
+        let before = ui.document.subviews
+        ui.refreshAges(now: now.addingTimeInterval(5 * 60))
+        assert(ageField.stringValue == "5m" && ui.ageLabels[0].field === ageField)
+        assert(ui.document.subviews.count == before.count && zip(ui.document.subviews, before).allSatisfy { $0 === $1 }) // No rebuild.
+        assert(ui.replyField.string == "Half-typed draft" && ui.replyField.selectedRange() == NSRange(location: 5, length: 5))
+        assert(window.firstResponder === ui.replyField)
+        ui.refreshAges(now: now.addingTimeInterval(3 * 3600))
+        assert(ageField.stringValue == "3h")
+        ui.refreshAges(now: now.addingTimeInterval(2 * 86400))
+        assert(ageField.stringValue == "2d")
+        assert(relativeAge(fresh.latest, now: now.addingTimeInterval(-60)) == "now") // Clock skew never shows a negative age.
+        window.contentView = nil
+        window.close()
+    }
+    print("PASS: relative ages refresh in place (now → 5m → 3h → 2d) without rebuilding the list or disturbing the composer, its draft, selection or focus")
+    do {
+        let ui = UnreadPopoverController()
+        for (state, expand) in [(demoSnapshot(), false), (demoSnapshot(), true), (Snapshot(chats: demoSnapshot().chats, syncOffline: true), true),
+                                (Snapshot(error: "busy"), false)] {
+            ui.state = state
+            ui.expanded = expand ? [state.chats[0].key] : []
+            ui.rebuild()
+            ui.view.layoutSubtreeIfNeeded()
+            let note = ui.receiptNote
+            assert(note.superview === ui.header && note.stringValue == "Previewing sends no read receipts" && !note.isHidden)
+            assert(note.frame.minY >= ui.heading.frame.maxY && note.frame.maxY <= ui.headerRule.frame.minY)
+            assert(note.frame.maxX <= ui.options.frame.minX && (!expand || note.frame.minX >= ui.backButton.frame.maxX))
+            assert(note.font!.pointSize < ui.heading.font!.pointSize)
+            let needed = ceil((note.stringValue as NSString).size(withAttributes: [.font: note.font!]).width)
+            assert(note.frame.width >= needed) // Never truncated at the fixed popover width.
+        }
+    }
+    print("PASS: header footnote \"Previewing sends no read receipts\" stays small, untruncated and clear of the back, options and close buttons in list, expanded, offline and error states")
     print("PASS: favourites pinned under \"★ Favourites\" then \"Other chats\", newest first in each; headings omitted when empty or when there are no favourites; ★ beside the name and \"Favourite\" in the VoiceOver label")
     var closed = false
     controller.onClose = { closed = true }
