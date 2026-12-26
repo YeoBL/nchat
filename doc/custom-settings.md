@@ -125,6 +125,8 @@ presence_poll_interval=120
 presence_poll_fast_interval=5
 presence_poll_telegram_interval=5
 presence_poll_count=50
+presence_poll_count_telegram=-1
+presence_poll_count_whatsapp=-1
 presence_poll_heartbeat_sec=300
 presence_poll_hidden_detect_sec=172800
 ```
@@ -141,18 +143,26 @@ presence_poll_hidden_detect_sec=172800
   the ranking (for example by a new message) has its next poll brought
   forward into the faster cadence.
 - `presence_poll_telegram_interval`: Telegram ignores the gradient and
-  polls every contact at this one flat cadence (default 5 s). Each
-  Telegram poll is a local TDLib cache read — no per-user server request —
-  so the frequent flat rate costs no server load.
-- `presence_poll_count` selects the most recent private chats per account
-  (50 by default). Their matched Telegram and WhatsApp contacts are also
-  included, even outside the other account's recent-chat limit. The final
-  tracked set can therefore exceed this count. Setting it to 0 disables
-  polling. Groups, self chats, status/newsletter ids and protocols without
-  background presence support are excluded.
+  polls every contact at this one flat cadence (default 5 s).
+- `presence_poll_count` sets the default number of recent private chats
+  selected per account (50). Groups, self chats, status/newsletter IDs and
+  protocols without background presence support are excluded.
+- `presence_poll_count_telegram` and `presence_poll_count_whatsapp` override
+  that limit for each account on their respective services when set to 0 or
+  more. Omit either setting or set it to `-1` to inherit `presence_poll_count`.
+  Other protocols always use the global limit. An effective count of 0
+  disables background polling for that account, including matched contacts.
+  For example, `presence_poll_count=0` with `presence_poll_count_telegram=200`
+  and the default WhatsApp setting polls only Telegram, provided
+  `presence_poll_enabled=1`.
+- A higher Telegram count adds local TDLib cache reads and costs no server
+  requests. Each WhatsApp contact uses a server-side presence subscription,
+  so keep the WhatsApp count moderate.
 - Cross-service selection uses complete phone numbers and the existing saved
   matches in `presence-contact-links.json`, with the same matching rules as
   the presence viewer. Edit manual matches with `m` in `nchat-presence`.
+  Matched counterparts on enabled accounts can extend the final tracked set
+  beyond the recent-chat limits.
   Matching and recent-chat changes refresh within about one second. A person's
   most recent selected conversation determines their polling priority on both
   services. Known private contacts can be sampled even without a conversation
