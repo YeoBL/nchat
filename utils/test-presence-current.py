@@ -147,6 +147,74 @@ def vocabulary_checks():
     check(app.people_count(1) == '1 person' and app.people_count(2) == '2 people', 'People count grammar')
 
 
+def help_checks(args, people, person):
+    """F1 and ? open help from every screen; ? and q type while searching."""
+    help_text = '\n'.join(text for text, _ in app.help_lines(99))
+    for needed in ('Reported online', 'Was online', 'Last seen', 'Seen recently', 'Within a week',
+                   'Within a month', 'stale', 'Clock mismatch', 'Unavailable', 'No report', '—',
+                   '5 minutes', 'No end observed', 'End unknown', '*', '~', 'Checked',
+                   'm · u', 'Link to the same person', 'unlink', 'All → Telegram → WhatsApp'):
+        check(needed in help_text, 'Help does not explain %r' % needed)
+    check(len(app.help_lines(99)) + 1 <= 30, 'Help does not fit one 100x30 screen')
+    for width in (26, 40, 60, 100, 216):
+        check(all(app.text_cells(text) <= width - 1 for text, _ in app.help_lines(width - 1)),
+              'Help crosses the edge at %d columns' % width)
+    for opener in (curses.KEY_F1, '?'):
+        for closer in ('\x1b', 'q', curses.KEY_F1, '?'):
+            window = Window([opener, closer, 'q'], 100, 30)
+            with patch.object(curses, 'curs_set'):
+                app.browse_current(window, args)
+            texts = [frame_text(frame) for frame in window.frames]
+            check('HELP · nchat-presence' in texts[1] and 'Latest reported status' in texts[2],
+                  'Help did not open with %r or close with %r' % (opener, closer))
+            check('Esc Close' in texts[1] and not any('↑↓ Scroll' in text for text in texts[1:2]),
+                  'Help at 100x30 is not one screen')
+    # While typing, ? and q are text, and F1 still opens help.
+    window = Window(['/', '?', 'q', curses.KEY_F1, '\x1b', '\n', 'q'], 80)
+    with patch.object(curses, 'curs_set'), patch.object(app, 'browse_person'):
+        app.browse_current(window, args)
+    texts = [frame_text(frame) for frame in window.frames]
+    check('?q_' in texts[3] and 'HELP' in texts[4] and '?q_' in texts[5],
+          'Search does not type ? and q, or F1 loses the query')
+    for opener in (curses.KEY_F1, '?'):
+        window = Window([opener, 'q', 'q'], 80, 24)
+        with patch.object(app, 'person_intervals', return_value=[]):
+            app.browse_person(window, args, person)
+        check('HELP' in frame_text(window.frames[1]) and 'Online activity' in frame_text(window.frames[2]),
+              'Help does not open from history with %r' % opener)
+    window = Window(['?', curses.KEY_F1, '\x1b', '\x1b'], 80, 24)
+    check(app.pick_person_link(window, person, people) is None, 'Picker help broke cancelling')
+    texts = [frame_text(frame) for frame in window.frames]
+    check('?_' in texts[1] and 'HELP' in texts[2] and '?_' in texts[3], 'Picker ? is not text or F1 lacks help')
+    show = Window(['j', 'G', 'q'], 40, 12)
+    app.show_help(show)
+    check('↑↓ Scroll' in frame_text(show.frames[0]) and show.frames[0] != show.frames[1],
+          'Help does not scroll on a small screen')
+    # Footers adapt but always keep Help and Quit/Back.
+    for width in (26, 30, 40, 60, 80, 100, 140, 216):
+        lines = app.footer_lines([('Enter History', 1), ('/ Find', 1), ('Tab Service', 3), ('m Link', 2),
+                                  ('u Unlink', 2), ('r Refresh', 5), ('PgUp/PgDn Page', 6), ('g/G Ends', 7),
+                                  ('F1 Help', 0), ('q Quit', 0)], width - 1)
+        check(len(lines) <= 2 and all(app.text_cells(line) <= width - 1 for line in lines)
+              and 'F1 Help' in ' '.join(lines) and 'q Quit' in ' '.join(lines), 'Footer at %d: %r' % (width, lines))
+        for height in (12, 24):
+            window = Window(['q'], width, height)
+            with patch.object(app, 'person_intervals', return_value=[]):
+                app.browse_person(window, args, person)
+            text = frame_text(window.frames[0])
+            check(width < 26 or height < 12 or ('F1 Help' in text and 'q/Esc Back' in text), 'History footer at %d' % width)
+            window = Window(['\x1b'], width, height)
+            app.pick_person_link(window, person, people)
+            text = frame_text(window.frames[0])
+            check('F1 Help' in text and 'Esc Back' in text, 'Picker footer at %d: %r' % (width, text))
+    # Tab cycles All → Telegram → WhatsApp → All.
+    window = Window(['\t', '\t', '\t', 'q'], 100)
+    with patch.object(curses, 'curs_set'):
+        app.browse_current(window, args)
+    labels = [frame[2][0].split(' · ')[0].strip() for frame in window.frames]
+    check(labels == ['ALL PEOPLE', 'WITH TELEGRAM', 'WITH WHATSAPP', 'ALL PEOPLE'], 'Tab order: %r' % labels)
+
+
 def terminal_check(args, width, interrupt=False, linking=False, history_query='jamie'):
     child, master = pty.fork()
     if child == 0:
@@ -171,6 +239,14 @@ def terminal_check(args, width, interrupt=False, linking=False, history_query='j
         while b'Latest reported status' not in output and time.monotonic() < deadline:
             read_for(.05)
         check(b'Latest reported status' in output, 'Normal CLI did not open the status screen')
+        help_start = len(output)
+        os.write(master, b'\x1bOP')  # F1 as the terminal sends it
+        deadline = time.monotonic() + 2
+        while b'HELP' not in output[help_start:] and time.monotonic() < deadline:
+            read_for(.03)
+        check(b'HELP' in output[help_start:], 'F1 from a real terminal does not open help')
+        os.write(master, b'\x1b')
+        read_for(.15)
         if linking:
             preference = Path(args.appdir) / 'presence-contact-links.json'
             os.write(master, b'm')
@@ -354,13 +430,19 @@ with tempfile.TemporaryDirectory(prefix='nchat-current-ui-') as temporary:
         with patch.object(curses, 'curs_set'), patch.object(curses, 'has_colors', return_value=False):
             app.browse_current(window, args)
         frames = ['\n'.join(value[0] for _, value in sorted(frame.items())) for frame in window.frames]
-        check('WHATSAPP' in frames[2] and 'Jamie' not in frames[2], 'Tab does not filter the service')
+        check('WITH TELEGRAM' in frames[2] and 'Jamie' in frames[2] and 'Fresh' not in frames[2],
+              'Tab does not move to the first service column (Telegram)')
         check(any('jamie_' in frame for frame in frames), 'Search does not update as typed')
         check(any('Auto-refresh · updated' in frame for frame in frames), 'Auto-refresh indicator missing')
         check(not any('Live' in frame for frame in frames), 'The list still claims to be live')
         check(any('Alex' in frame and '123' in frame for frame in frames), 'Selected identity detail missing')
         for frame in window.frames:
-            check('q Quit' in frame[23][0], 'Quit help is clipped or absent')
+            footer = frame.get(22, ('', 0))[0] + '\n' + frame[23][0]
+            if 'SEARCH name/number' in frame[2][0]:
+                check('Enter Apply · Esc Cancel' in footer and 'q Quit' not in footer and 'F1 Help' in footer,
+                      'Typing a search still advertises q Quit: %r' % footer)
+            else:
+                check('q Quit' in footer and 'F1 Help' in footer, 'Quit or Help is clipped or absent: %r' % footer)
             for text, _ in frame.values():
                 check(sum(max(0, app._libc.wcwidth(char)) for char in text) < width,
                       'Rendered frame crosses the terminal edge')
@@ -632,6 +714,7 @@ with tempfile.TemporaryDirectory(prefix='nchat-current-ui-') as temporary:
           'An action note vanished within its minimum lifetime during error refreshes: %r' % notes[1:5])
     check(action not in notes[5] and 'retry' in notes[5], 'A stale action note stayed after a later key')
     check(action in notes[6] and action not in notes[7], 'An action note never expires by itself')
+    help_checks(args, people, alex_person)
     # Idle ticks inspect metadata but do not reparse unchanged history.
     window = Window([curses.KEY_RESIZE, curses.KEY_RESIZE, 'q'], 120)
     with patch.object(app, 'current_people', return_value=people) as reloads, \

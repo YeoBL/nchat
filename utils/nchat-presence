@@ -35,6 +35,7 @@ import signal
 import sqlite3
 import sys
 import tempfile
+import textwrap
 import time
 import stat
 import unicodedata
@@ -1105,6 +1106,138 @@ def interval_lines(interval, width, now):
             fit_screen('  ' + duration, width)]
 
 
+def footer_lines(items, width, limit=2):
+    """Pack footer items, in order, into at most `limit` lines of `width`
+    cells. items are (text, rank): rank 0 is always kept; higher ranks are
+    dropped first until the rest fits."""
+    items = list(items)
+    while True:
+        lines, line = [], ''
+        for text, _ in items:
+            candidate = (line + ' · ' + text) if line else ' ' + text
+            if line and text_cells(candidate) > width:
+                lines.append(line)
+                candidate = ' ' + text
+            line = candidate
+        lines.append(line)
+        optional = [index for index, (_, rank) in enumerate(items) if rank]
+        if (len(lines) <= limit and all(text_cells(value) <= width for value in lines)) or not optional:
+            return lines[:limit]
+        drop = max(optional, key=lambda index: (items[index][1], index))
+        del items[drop]
+
+
+def put_footer(put, height, lines, rows=2):
+    """Bottom-anchored footer in a fixed band of `rows` lines."""
+    for offset, text in enumerate(lines[-rows:]):
+        put(height - min(rows, len(lines)) + offset, text)
+
+
+HELP = (
+    ('STATUS LABELS', (
+        ('', 'Each value is the latest report nchat recorded, not live presence. '
+             'A report is fresh for 5 minutes.'),
+        ('Reported online · 2m ago', 'Online in a report at most 5 minutes old'),
+        ('Was online · 18m ago', 'Online in an older report; they may have left since'),
+        ('Last seen today 00:51', "Offline; the platform's own last-seen time"),
+        ('Seen recently', "Telegram's coarse last seen; also Within a week, Within a month"),
+        ('… · stale', 'An offline or coarse report more than 5 minutes old'),
+        ('Clock mismatch', "The report time is ahead of this computer's clock"),
+        ('Unavailable', 'Hidden by privacy settings, or no last-seen data'),
+        ('No report', 'A linked account with no reports yet'),
+        ('—', 'No account on this service'),
+        ('Checked 1m ago', 'Details panel: when nchat last polled that account'),
+    )),
+    ('HISTORY', (
+        ('* · ~', 'Last-seen report with no observed start · estimated duration'),
+        ('No end observed', 'Online at the latest report; no offline report since'),
+        ('End unknown', 'The end was lost: hidden, a gap in polling or a clock change'),
+    )),
+    ('KEYS', (
+        ('↑↓ j k · PgUp/PgDn · g G', 'Move · page · first or last'),
+        ('/ · Ctrl+F · f', 'Find a name or number; Enter applies, Esc cancels'),
+        ('Tab · Esc', 'Service: All → Telegram → WhatsApp · Esc clears search and service'),
+        ('Enter · r', 'Online history of the selected person · refresh now'),
+        ('m · u', 'Link to the same person on the other service · unlink links you made'),
+        ('F1 · ? · q', 'This help · quit (Back in history and the link picker)'),
+    )),
+)
+
+
+def help_lines(width):
+    """(text, bold) lines of the help overlay, wrapped to width cells."""
+    lines = [(' HELP · nchat-presence', True)]
+    term_width = 26 if width >= 70 else 0
+    for heading, entries in HELP:
+        lines += [('', False), (' ' + heading, True)]
+        for term, text in entries:
+            if not term:
+                lines += [('  ' + part, False) for part in textwrap.wrap(text, max(10, width - 3))]
+            elif term_width:
+                parts = textwrap.wrap(text, max(10, width - term_width - 4))
+                lines.append(('  ' + pad_screen(term, term_width) + ' ' + parts[0], False))
+                lines += [(' ' * (term_width + 3) + part, False) for part in parts[1:]]
+            else:
+                lines += [('  ' + part, False) for part in textwrap.wrap(term, max(10, width - 3))]
+                lines += [('    ' + part, False) for part in textwrap.wrap(text, max(10, width - 5))]
+    return lines
+
+
+def is_help_key(key, typing=False):
+    """F1 always opens help; ? only outside text entry."""
+    import curses
+    return key == curses.KEY_F1 or (key == '?' and not typing)
+
+
+def show_help(win):
+    """One-screen guide to keys and labels. Esc, q, F1 or ? closes it."""
+    import curses
+    scroll = 0
+    while True:
+        height, width = win.getmaxyx()
+        lines = help_lines(width - 1)
+        body = max(1, height - 1)
+        scroll = max(0, min(scroll, len(lines) - body))
+        win.erase()
+
+        def put(y, text, attribute=0):
+            if 0 <= y < height and width > 1:
+                try:
+                    win.addstr(y, 0, fit_screen(text, width - 1), attribute)
+                except curses.error:
+                    pass
+
+        tiny = height < 6 or width < 26
+        if tiny:
+            put(0, 'Esc Close · Enlarge terminal')
+        else:
+            for y, (text, bold) in enumerate(lines[scroll:scroll + body]):
+                put(y, text, curses.A_BOLD if bold else 0)
+            more = len(lines) > body
+            put_footer(put, height, footer_lines(
+                [('↑↓ Scroll', 1)] * more + [('Esc Close', 0)], width - 1, 1), 1)
+        win.refresh()
+        key = read_key(win)
+        if key is None or key == curses.KEY_RESIZE:
+            continue
+        if key in ('\x1b', 'q', 'Q', '?', '\x03', curses.KEY_F1):
+            return
+        if tiny:
+            continue
+        if key in (curses.KEY_DOWN, 'j'):
+            scroll += 1
+        elif key in (curses.KEY_UP, 'k'):
+            scroll = max(0, scroll - 1)
+        elif key in (curses.KEY_NPAGE, ' '):
+            scroll += body
+        elif key == curses.KEY_PPAGE:
+            scroll = max(0, scroll - body)
+        elif key in ('g', curses.KEY_HOME):
+            scroll = 0
+        elif key in ('G', curses.KEY_END):
+            scroll = len(lines)
+
+
 def browse_person(win, args, person):
     import curses
 
@@ -1172,9 +1305,9 @@ def browse_person(win, args, person):
         put(height - 4, ' ' + str(first) + '–' + str(last) + ' of ' + str(len(intervals)) + ' entries', curses.A_DIM)
         put(height - 3, ' * = last-seen report · ~ = estimated duration' if width >= 54
             else ' * Last seen · ~ estimated', curses.A_DIM)
-        put(height - 2, ' ↑↓/j k Scroll  PgUp/PgDn Page  g/G Ends  r Refresh' if width >= 54
-            else ' ↑↓ Scroll · r Refresh')
-        put(height - 1, ' q/Esc Back to contacts')
+        put_footer(put, height, footer_lines(
+            [('↑↓ Scroll', 1), ('PgUp/PgDn Page', 3), ('g/G Ends', 4), ('r Refresh', 2),
+             ('F1 Help', 0), ('q/Esc Back', 0)], width - 1))
         tiny = height < 12 or width < 26
         if tiny:
             win.erase()
@@ -1187,7 +1320,9 @@ def browse_person(win, args, person):
             return
         if tiny:
             continue  # Only resize and Back work until the view fits.
-        if key in ('r', 'R'):
+        if is_help_key(key):
+            show_help(win)
+        elif key in ('r', 'R'):
             refresh_requested = True
         elif key in (curses.KEY_DOWN, 'j'):
             scroll += 1
@@ -1235,8 +1370,10 @@ def pick_person_link(win, source, people):
                             curses.A_REVERSE if index == selected else 0))
         if not rows:
             content.append((4, 'No unpaired match. Esc cancels.', 0))
-        content.extend([(height - 2, '↑↓ Choose  Enter Link', 0),
-                        (height - 1, 'Type to search  Esc Cancel', 0)])
+        footer = footer_lines([('↑↓ Choose', 1), ('Enter Link', 1), ('Type to search', 2),
+                               ('F1 Help', 0), ('Esc Back', 0)], width - 1)
+        content.extend((height - len(footer) + offset, text.lstrip(), 0)
+                       for offset, text in enumerate(footer))
         for y, text, attribute in content:
             if 0 <= y < height and width > 1:
                 try:
@@ -1259,6 +1396,9 @@ def pick_person_link(win, source, people):
             return None
         if tiny:
             continue  # Only resize and Back work until the picker fits.
+        if is_help_key(key, typing=True):
+            show_help(win)
+            continue
         elif key in ('\n', '\r', curses.KEY_ENTER) and rows:
             return rows[selected]
         elif key == curses.KEY_DOWN:
@@ -1283,7 +1423,7 @@ def pick_person_link(win, source, people):
             selected, top = 0, 0
 
 
-IDLE_NOTE = 'Reported status, not live presence · m links contacts · u removes manual links'
+IDLE_NOTE = 'Reported status, not live presence · F1 explains the labels'
 NOTE_MIN_SECONDS = 3.0   # an action note survives refreshes and keys this long
 NOTE_MAX_SECONDS = 8.0   # and then clears by itself
 
@@ -1418,12 +1558,13 @@ def browse_current(win, args):
                         detail += ' · +' + str(others) + ' accounts'
                 put(height - 5 + offset, ' ' + detail)
         put(height - 3, ' ' + notes.current(), curses.A_DIM)
-        if width < 72:
-            put(height - 2, ' / Find name/number  Enter History')
-            put(height - 1, ' q Quit  r Refresh  m Link  u Unlink')
+        if searching:
+            items = [('Enter Apply', 0), ('Esc Cancel', 0), ('↑↓ Move', 2), ('F1 Help', 0)]
         else:
-            put(height - 2, ' / Ctrl+F Find name/number  Tab Filter  Enter History')
-            put(height - 1, ' q Quit  Esc Clear  r Refresh  m Link  u Unlink  PgUp/PgDn Page  g/G Ends')
+            items = [('Enter History', 1), ('/ Find', 1), ('Tab Service', 3), ('m Link', 2), ('u Unlink', 2),
+                     ('r Refresh', 5)] + [('Esc Clear', 4)] * bool(query or service != 'All') + [
+                     ('PgUp/PgDn Page', 6), ('g/G Ends', 7), ('F1 Help', 0), ('q Quit', 0)]
+        put_footer(put, height, footer_lines(items, width - 1))
         tiny = height < (13 if width < 45 else 12) or width < 26
         if tiny:
             win.erase()
@@ -1437,6 +1578,9 @@ def browse_current(win, args):
                 return
             continue  # Only resize and quit work until the list fits.
         notes.key_pressed()
+        if is_help_key(key, typing=searching):
+            show_help(win)
+            continue
         if searching:
             if key in (curses.KEY_DOWN, curses.KEY_UP, curses.KEY_NPAGE, curses.KEY_PPAGE):
                 searching = False
@@ -1470,7 +1614,7 @@ def browse_current(win, args):
         elif key in ('G', curses.KEY_END):
             selection = max(0, len(rows) - 1)
         elif key == '\t':
-            services = ['All', 'WhatsApp', 'Telegram']
+            services = ['All', 'Telegram', 'WhatsApp']  # the column order
             service = services[(services.index(service) + 1) % len(services)]
             selection, top = 0, 0
         elif key in ('\n', '\r', curses.KEY_ENTER) and rows:
