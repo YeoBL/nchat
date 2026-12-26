@@ -111,6 +111,15 @@ struct Snapshot: Codable {
     var chats: [UnreadChat] = []
     var error: String? = nil
     var syncOffline = false
+    // Keep the frozen order and upper bound, dropping IDs no longer listed.
+    func eligible(_ frozen: UnreadChat) -> UnreadChat? {
+        guard error == nil, let current = chats.first(where: { $0.key == frozen.key }) else { return nil }
+        let listed = Set(current.messageIDs)
+        var target = frozen
+        target.messageIDs = frozen.messageIDs.filter { listed.contains($0) }
+        return target.messageIDs.isEmpty ? nil : target
+    }
+
     var total: Int { chats.reduce(0) { $0 + $1.count } }
     var hasFavouriteUnread: Bool {
         !syncOffline && error == nil && chats.contains { $0.isFavourite == true && $0.count > 0 }
@@ -574,8 +583,6 @@ final class ChatActionButton: NSButton {
     var chat: UnreadChat?
 }
 
-// Inline read-receipt confirmation. Cancel is the default (Return) button,
-// but never steals Return from the message box while someone is typing.
 struct DismissedChat {
     let id = UUID()
     let chat: UnreadChat
@@ -589,8 +596,14 @@ final class UndoButton: NSButton {
     var dismissal: UUID?
 }
 
+struct ReadConfirmation {
+    let id = UUID()
+    var chat: UnreadChat
+}
+
+// Cancel owns Return unless the user is typing in the composer.
 final class ConfirmButton: NSButton {
-    var chat: UnreadChat?
+    var confirmationID: UUID?
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         if let text = window?.firstResponder as? NSTextView, text.isEditable { return false }
         return super.performKeyEquivalent(with: event)
@@ -728,8 +741,12 @@ final class UnreadPopoverController: NSViewController, NSTextViewDelegate {
     var sendStatuses: [String: String] = [:]
     var unconfirmedTexts: [String: String] = [:]
     var afterSend: [String: AfterSend] = [:]
-    var state = Snapshot()
-    var expanded: Set<String> = []
+    var state = Snapshot() {
+        didSet { validateConfirmation() }
+    }
+    var expanded: Set<String> = [] {
+        didSet { validateConfirmation() }
+    }
     var previews: [String: [PreviewMessage]] = [:]
     var errors: [String: String] = [:]
     var onToggle: ((UnreadChat) -> Void)?
@@ -745,7 +762,7 @@ final class UnreadPopoverController: NSViewController, NSTextViewDelegate {
     var markingRead: Set<String> = []
     var actionErrors: [String: String] = [:]
     // Frozen when the confirmation opens; later arrivals never enlarge it.
-    var confirmingRead: [String: UnreadChat] = [:]
+    var confirmingRead: ReadConfirmation?
     var readStatuses: [String: String] = [:]
     var readAccepted: Set<String> = []
     var readAfterSend: Set<String> = []
@@ -754,7 +771,8 @@ final class UnreadPopoverController: NSViewController, NSTextViewDelegate {
     var dismissals: [DismissedChat] = []
     var undoWindow: TimeInterval = 10
     var onUndoDismiss: ((DismissedChat) -> Void)?
-    private var focusConfirmKey: String?
+    private weak var cancelButton: ConfirmButton?
+    private var confirmationFrame = NSRect.zero
     var onResize: ((NSSize) -> Void)?
     var onOpenImage: (URL) -> Void = openFullImageInPreview
     var onImageOpenError: (String) -> Void = imageOpenError
@@ -893,7 +911,7 @@ final class UnreadPopoverController: NSViewController, NSTextViewDelegate {
     }
 
     override func cancelOperation(_ sender: Any?) {
-        if !confirmingRead.isEmpty { confirmingRead.removeAll(); rebuild() }
+        if confirmingRead != nil { confirmingRead = nil; rebuild() }
         else if replyChat != nil { closeComposer() }
         else if expanded.isEmpty { onClose?() } else { onCollapse?() }
     }
@@ -1057,6 +1075,19 @@ final class UnreadPopoverController: NSViewController, NSTextViewDelegate {
         let y = min(row.frame.minY, max(0, document.frame.height - scroll.contentView.bounds.height))
         scroll.contentView.scroll(to: NSPoint(x: 0, y: y))
         scroll.reflectScrolledClipView(scroll.contentView)
+    }
+
+    // Limit scrolling to the message viewport. For an oversized confirmation
+    // keep its action buttons visible even with the composer open.
+    private func revealFeedback(_ frame: NSRect) {
+        view.layoutSubtreeIfNeeded()
+        let clip = scroll.contentView
+        let visible = clip.bounds
+        guard !visible.contains(frame) else { return }
+        let desired = frame.maxY > visible.maxY || frame.height > visible.height
+            ? frame.maxY - visible.height : frame.minY
+        clip.scroll(to: NSPoint(x: 0, y: max(0, min(desired, document.frame.height - visible.height))))
+        scroll.reflectScrolledClipView(clip)
     }
 
     @discardableResult
@@ -1319,6 +1350,9 @@ final class UnreadPopoverController: NSViewController, NSTextViewDelegate {
         // Each Undo covers only the IDs newly persisted by this action.
         dismissals.insert(DismissedChat(chat: chat, entries: entries, expires: now.addingTimeInterval(undoWindow)), at: 0)
         rebuild()
+        if let undo = document.subviews.compactMap({ $0 as? UndoButton }).first(where: { $0.dismissal == dismissals.first?.id }) {
+            revealFeedback(undo.frame.insetBy(dx: 0, dy: -5))
+        }
         DispatchQueue.main.asyncAfter(deadline: .now() + undoWindow + 0.1) { [weak self] in self?.pruneDismissals() }
     }
 
@@ -1385,7 +1419,7 @@ final class UnreadPopoverController: NSViewController, NSTextViewDelegate {
         mark.sizeToFit()
         let markWidth = max(120, mark.frame.width + 12)
         mark.frame = NSRect(x: width - 16 - markWidth, y: y + 3, width: markWidth, height: 28)
-        mark.isEnabled = !state.syncOffline && !busy && confirmingRead[chat.key] == nil
+        mark.isEnabled = canBeginRead(chat.key) && !state.syncOffline
         mark.toolTip = state.syncOffline ? markReadOfflineText :
             "Mark these messages as read in \(chat.service). Sends read receipts; asks first."
         mark.setAccessibilityLabel("Mark \(count) \(count == 1 ? "message" : "messages") in \(clean(chat.name)) as read. Asks for confirmation.")
@@ -1398,7 +1432,8 @@ final class UnreadPopoverController: NSViewController, NSTextViewDelegate {
         if let status = readStatus(chat) {
             y += label(status, x: 60, y: y, width: width - 76, size: 11, secondary: true, lines: 3, alignment: .right) + 8
         }
-        guard let frozen = confirmingRead[chat.key] else { return y }
+        guard let confirmation = confirmingRead, confirmation.chat.key == chat.key else { return y }
+        let frozen = confirmation.chat
         let top = y + 2
         y += 12
         y += label(markReadPrompt(frozen), x: 60, y: y, width: width - 86, size: 12, lines: 0) + 4
@@ -1412,7 +1447,7 @@ final class UnreadPopoverController: NSViewController, NSTextViewDelegate {
         let cancel = ConfirmButton(title: "Cancel", target: self, action: #selector(cancelMarkRead(_:)))
         let confirm = ConfirmButton(title: "Mark as read", target: self, action: #selector(confirmMarkRead(_:)))
         for (button, x, buttonWidth) in [(confirm, width - 230, CGFloat(118)), (cancel, width - 106, CGFloat(84))] {
-            button.chat = frozen
+            button.confirmationID = confirmation.id
             button.bezelStyle = .rounded
             button.font = .systemFont(ofSize: 12)
             button.frame = NSRect(x: x, y: y, width: buttonWidth, height: 28)
@@ -1426,40 +1461,67 @@ final class UnreadPopoverController: NSViewController, NSTextViewDelegate {
         y += 40
         let card = MessageCard(frame: NSRect(x: 46, y: top, width: width - 62, height: y - top - 4))
         document.addSubview(card, positioned: .below, relativeTo: nil)
-        if focusConfirmKey == chat.key {
-            focusConfirmKey = nil
-            view.window?.makeFirstResponder(cancel)
-        }
+        cancelButton = cancel
+        confirmationFrame = card.frame
         return y
     }
 
     @objc func clearChat(_ sender: ChatActionButton) {
         if let chat = sender.chat { onClear?(chat) }
     }
+    private func canBeginRead(_ key: String) -> Bool {
+        if case .markRead? = afterSend[key] { return false }
+        return expanded.contains(key) && !markingRead.contains(key) && confirmingRead?.chat.key != key
+    }
+
+    private func validateConfirmation() {
+        guard let confirmation = confirmingRead else { return }
+        let key = confirmation.chat.key
+        guard expanded.contains(key), !state.syncOffline, let eligible = state.eligible(confirmation.chat) else {
+            confirmingRead = nil
+            return
+        }
+        confirmingRead?.chat = eligible
+    }
+
     @objc func beginMarkRead(_ sender: ChatActionButton) {
         guard let key = sender.chat?.key, let current = state.chats.first(where: { $0.key == key }),
-              !markingRead.contains(key), confirmingRead[key] == nil else { return }
+              canBeginRead(key), !current.messageIDs.isEmpty else { return }
         readStatuses[key] = nil
         readAccepted.remove(key)
-        if state.syncOffline { readStatuses[key] = markReadOfflineText }
-        else { confirmingRead[key] = current; focusConfirmKey = key }
-        if let refusal = readStatuses[key] { onAnnounce(refusal) }
+        if state.syncOffline {
+            readStatuses[key] = markReadOfflineText
+            onAnnounce(markReadOfflineText)
+            rebuild()
+            return
+        }
+        confirmingRead = ReadConfirmation(chat: current)
         rebuild()
+        if let cancel = cancelButton {
+            view.window?.makeFirstResponder(cancel)
+            revealFeedback(confirmationFrame)
+        }
     }
+
     @objc func cancelMarkRead(_ sender: ConfirmButton) {
-        guard let key = sender.chat?.key else { return }
-        confirmingRead.removeValue(forKey: key)
+        guard let active = confirmingRead, sender.confirmationID == active.id else { return }
+        confirmingRead = nil
         rebuild()
     }
+
     @objc func confirmMarkRead(_ sender: ConfirmButton) {
-        // Removing the frozen request first makes a second click a no-op.
-        guard let key = sender.chat?.key, let frozen = confirmingRead.removeValue(forKey: key) else { return }
-        if state.syncOffline { readStatuses[key] = markReadOfflineText; onAnnounce(markReadOfflineText); rebuild(); return }
-        requestMarkRead(frozen)
+        guard let active = confirmingRead, sender.confirmationID == active.id else { return }
+        confirmingRead = nil
+        guard canBeginRead(active.chat.key), !state.syncOffline, let target = state.eligible(active.chat) else {
+            rebuild()
+            return
+        }
+        requestMarkRead(target)
     }
 
     func requestMarkRead(_ chat: UnreadChat) {
         guard !markingRead.contains(chat.key) else { return }
+        if confirmingRead?.chat.key == chat.key { confirmingRead = nil }
         readStatuses[chat.key] = nil
         readAccepted.remove(chat.key)
         markingRead.insert(chat.key)
@@ -1489,7 +1551,6 @@ final class UnreadPopoverController: NSViewController, NSTextViewDelegate {
 
     // Chats that left the unread list take their transient read state along.
     func pruneTransientState(keeping keys: Set<String>) {
-        confirmingRead = confirmingRead.filter { keys.contains($0.key) }
         readStatuses = readStatuses.filter { keys.contains($0.key) }
         readAccepted.formIntersection(keys)
     }
@@ -1582,6 +1643,8 @@ final class UnreadPopoverController: NSViewController, NSTextViewDelegate {
         case (.sendAndDismiss, nil): afterSend[chat.key] = .note("Nothing dismissed: this chat is no longer in the unread list.")
         case (.sendAndMarkRead, let target?):
             afterSend[chat.key] = .markRead(target)
+            if confirmingRead?.chat.key == chat.key { confirmingRead = nil }
+            rebuild()
         case (.sendAndDismiss, let target?): afterSend[chat.key] = .dismiss(target)
         }
         sending.insert(chat.key)
@@ -1592,6 +1655,7 @@ final class UnreadPopoverController: NSViewController, NSTextViewDelegate {
     func completeReply(_ chat: UnreadChat, text: String, outcome: ReplyOutcome) {
         sending.remove(chat.key)
         let next = afterSend.removeValue(forKey: chat.key)
+        if case .markRead? = next { rebuild() }
         let followUpSuffix: String
         switch next {
         case .markRead?: followUpSuffix = " Nothing was marked as read."
@@ -1935,8 +1999,8 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 let added = try self.reader.clear(chat)
                 let state = self.reader.snapshot()
                 DispatchQueue.main.async {
-                    self.content.didDismiss(chat, entries: added)
                     self.render(state)
+                    self.content.didDismiss(chat, entries: added)
                 }
             } catch {
                 DispatchQueue.main.async { self.content.dismissFailed(chat, error: "Couldn't save the dismissal. Please retry.") }
@@ -2159,6 +2223,100 @@ func testWidgetPolls(_ root: URL) {
     print("PASS: actual widget poll controls→MenuBar→async transport; single/multiple choice, limits, results, current votes, withdrawal, busy/rejection/unknown guards, closed polls, wrapping and stale callbacks; no read or text-send actions")
 }
 
+func testConfirmationLifetime(_ root: URL) {
+    let pipeline = MenuBar(root: root.path, diagnosticPath: root.appendingPathComponent("confirmation").path)
+    let ui = pipeline.content
+    let window = NSWindow(contentRect: NSRect(x: -2000, y: -2000, width: 454, height: 300),
+                          styleMask: [.borderless], backing: .buffered, defer: false)
+    window.isReleasedWhenClosed = false
+    window.contentView = ui.view
+    defer { window.contentView = nil; window.close() }
+    let fixture = demoSnapshot()
+    let first = fixture.chats[1], last = fixture.chats.last!
+    var requests: [[String]] = []
+    ui.onMarkRead = { requests.append($0.messageIDs) }
+    ui.onSend = { _, _, _ in }
+    ui.onAnnounce = { _ in }
+    ui.state = fixture
+    ui.maxHeight = 300
+    func expand() {
+        ui.expanded = [first.key, last.key]
+        ui.previews = [first.key: demoMessages(), last.key: demoMessages()]
+        ui.rebuild()
+    }
+    func controls<T: NSButton>(_ type: T.Type) -> [T] { ui.document.subviews.compactMap { $0 as? T } }
+    @discardableResult
+    func open(_ chat: UnreadChat) -> ConfirmButton {
+        let mark = controls(ChatActionButton.self).first { $0.chat?.key == chat.key && $0.title.hasPrefix("Mark ") }!
+        ui.beginMarkRead(mark)
+        return controls(ConfirmButton.self).first { $0.title == "Mark as read" }!
+    }
+    func scrollToEnd() {
+        ui.scroll.contentView.scroll(to: NSPoint(x: 0, y: ui.document.frame.height - ui.scroll.contentView.bounds.height))
+        assert(ui.scroll.contentView.bounds.minY > 0)
+    }
+    expand()
+    let old = open(first)
+    scrollToEnd()
+    open(last)
+    let buttons = controls(ConfirmButton.self)
+    assert(buttons.count == 2 && ui.confirmingRead?.chat.key == last.key)
+    assert(buttons.allSatisfy { $0.visibleRect.contains($0.bounds) && ui.scroll.documentVisibleRect.contains($0.frame) })
+    let cancel = buttons.first { $0.title == "Cancel" }!
+    assert(window.firstResponder === cancel || !cancel.acceptsFirstResponder)
+    let enter = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+        windowNumber: window.windowNumber, context: nil, characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36)!
+    assert(window.performKeyEquivalent(with: enter) && ui.confirmingRead == nil && requests.isEmpty)
+    print("PASS: only the latest confirmation owns Return and Cancel, even across expanded chats")
+    open(first)
+    ui.confirmMarkRead(old)
+    assert(ui.confirmingRead != nil && requests.isEmpty) // Same chat, obsolete button.
+    pipeline.toggleChat(first)
+    assert(ui.confirmingRead == nil)
+    expand()
+    open(first)
+    pipeline.collapseChats()
+    assert(ui.confirmingRead == nil)
+    expand()
+    open(first)
+    pipeline.popoverDidClose(Notification(name: NSPopover.didCloseNotification, object: pipeline.popover))
+    assert(ui.confirmingRead == nil)
+    expand()
+    let expired = open(first)
+    ui.state.chats[1].messageIDs = ["replacement"]
+    ui.state = fixture
+    ui.confirmMarkRead(expired)
+    assert(ui.confirmingRead == nil && requests.isEmpty)
+    open(first)
+    ui.state.chats[1].messageIDs = [first.messageIDs[1], "new"]
+    ui.rebuild()
+    ui.confirmMarkRead(controls(ConfirmButton.self).first { $0.title == "Mark as read" }!)
+    assert(requests == [[first.messageIDs[1]]])
+    ui.completeMarkRead(first, outcome: .failed("Synthetic failure"))
+    ui.state = fixture
+    ui.replyChat = first
+    ui.replyField.string = "Synthetic"
+    ui.rebuild()
+    let competing = open(first)
+    ui.submitReply(.sendAndMarkRead)
+    assert(ui.confirmingRead == nil)
+    ui.confirmMarkRead(competing)
+    ui.completeReply(first, text: "Synthetic", outcome: .accepted)
+    ui.completeMarkRead(first, outcome: .accepted)
+    ui.confirmMarkRead(competing)
+    assert(requests == [[first.messageIDs[1]], first.messageIDs])
+    print("PASS: collapse, close, invalidation and competing sends retire frozen confirmations and stale buttons")
+    scrollToEnd()
+    open(last)
+    assert(controls(ConfirmButton.self).count == 2 && controls(ConfirmButton.self).allSatisfy { $0.visibleRect.contains($0.bounds) })
+    ui.cancelOperation(nil)
+    scrollToEnd()
+    ui.didDismiss(last, entries: [last.id + "\n" + last.messageIDs[0]])
+    let undo = controls(UndoButton.self).first!
+    assert(undo.visibleRect.contains(undo.bounds) && ui.scroll.documentVisibleRect.contains(undo.frame))
+    print("PASS: confirmation buttons and lower-chat Undo are visible at 300 pt, including with the composer open")
+}
+
 func testMarkReadConfirmation() {
     _ = NSApplication.shared
     let window = NSWindow(contentRect: NSRect(x: -2000, y: -2000, width: 454, height: 700),
@@ -2189,7 +2347,7 @@ func testMarkReadConfirmation() {
         let lastCard = ui.document.subviews.filter { $0 is MessageCard }.map(\.frame.maxY).max()!
         assert(mark.frame.minY >= lastCard) // After the messages.
         mark.performClick(nil)
-        assert(requests.isEmpty && ui.confirmingRead[chat.key]?.messageIDs == ["a", "b", "c"])
+        assert(requests.isEmpty && ui.confirmingRead?.chat.messageIDs == ["a", "b", "c"])
         let prompt = "Mark 3 messages in Synthetic chat on \(service) as read? This sends read receipts, even with receipts off in nchat."
         assert(labels().contains(prompt))
         assert(labels().contains("Telegram may also mark older messages read.") == (service == "Telegram"))
@@ -2203,14 +2361,14 @@ func testMarkReadConfirmation() {
         assert(window.makeFirstResponder(ui.replyField))
         let returnKey = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
             windowNumber: window.windowNumber, context: nil, characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36)!
-        assert(!window.performKeyEquivalent(with: returnKey) && ui.confirmingRead[chat.key] != nil)
+        assert(!window.performKeyEquivalent(with: returnKey) && ui.confirmingRead != nil)
         // Esc cancels the confirmation before closing the composer.
         ui.cancelOperation(nil)
-        assert(ui.confirmingRead.isEmpty && ui.replyChat != nil && requests.isEmpty)
+        assert(ui.confirmingRead == nil && ui.replyChat != nil && requests.isEmpty)
         ui.closeComposer()
         markButton()!.performClick(nil)
         assert(window.makeFirstResponder(nil))
-        assert(window.performKeyEquivalent(with: returnKey) && ui.confirmingRead.isEmpty && requests.isEmpty) // Return = Cancel.
+        assert(window.performKeyEquivalent(with: returnKey) && ui.confirmingRead == nil && requests.isEmpty) // Return = Cancel.
         // Frozen IDs: arrivals after opening never enlarge the request.
         markButton()!.performClick(nil)
         var grown = chat; grown.messageIDs.append("arrived-later")
@@ -2227,7 +2385,7 @@ func testMarkReadConfirmation() {
         ui.pruneTransientState(keeping: [chat.key])
         assert(ui.readAccepted.contains(chat.key)) // Stays until the chat leaves the list.
         ui.pruneTransientState(keeping: [])
-        assert(ui.readAccepted.isEmpty && ui.readStatuses.isEmpty && ui.confirmingRead.isEmpty)
+        assert(ui.readAccepted.isEmpty && ui.readStatuses.isEmpty && ui.confirmingRead == nil)
         // Failure texts are read-specific, never the composer's "Draft kept".
         for (outcome, text) in [(ReplyOutcome.failed(WidgetReplyBridge.markReadNotRunning), WidgetReplyBridge.markReadNotRunning),
                                 (.failed("Read request rejected. Reopen the widget and retry."), "Read request rejected. Reopen the widget and retry."),
@@ -2254,13 +2412,14 @@ func testMarkReadConfirmation() {
         assert(!markButton()!.isEnabled && markButton()!.toolTip == markReadOfflineText && labels().contains(markReadOfflineText))
         assert(buttons(ChatActionButton.self).first { $0.title == "Dismiss" }!.isEnabled)
         ui.beginMarkRead(markButton()!)
-        assert(ui.confirmingRead.isEmpty && requests.count == 2)
+        assert(ui.confirmingRead == nil && requests.count == 2)
         // Going offline while the prompt is open still refuses to send.
         ui.state = Snapshot(chats: [chat]); ui.rebuild()
         markButton()!.performClick(nil)
+        let stale = buttons(ConfirmButton.self).first { $0.title == "Mark as read" }!
         ui.state = Snapshot(chats: [chat], syncOffline: true); ui.rebuild()
-        ui.confirmMarkRead(buttons(ConfirmButton.self).first { $0.title == "Mark as read" }!)
-        assert(requests.count == 2 && ui.readStatuses[chat.key] == markReadOfflineText)
+        ui.confirmMarkRead(stale)
+        assert(requests.count == 2 && ui.confirmingRead == nil && labels().contains(markReadOfflineText))
         window.contentView = nil
     }
     window.close()
@@ -2299,6 +2458,7 @@ func testMarkReadConfirmation() {
                           "Spoken chat: Couldn't save the dismissal. Please retry."])
         spoken.removeAll()
         ui.state = Snapshot(chats: [chat], syncOffline: true)
+        ui.expanded = [chat.key]
         ui.beginMarkRead({ let b = ChatActionButton(); b.chat = chat; return b }())
         assert(spoken == [markReadOfflineText])
     }
@@ -3237,6 +3397,7 @@ func selfTest() throws {
     print("PASS: send-and-read includes messages arriving during composition, but excludes messages arriving after the shortcut, on both services")
     testWidgetPolls(root)
     testMarkReadConfirmation()
+    testConfirmationLifetime(root)
     let bridgeRoot = root.appendingPathComponent("read-bridge")
     let bridgeCache = bridgeRoot.appendingPathComponent("history/Telegram_test/db.sqlite").path
     func readFailure() -> String? {
@@ -3475,7 +3636,7 @@ func renderUITests(_ directory: String) throws {
     controller.rebuild()
     controller.beginMarkRead(controller.document.subviews.compactMap { $0 as? ChatActionButton }.first { $0.title.hasPrefix("Mark ") }!)
     try save("16-mark-read-confirm-telegram")
-    controller.confirmingRead.removeAll()
+    controller.confirmingRead = nil
     controller.readAccepted.insert(chat.key)
     try save("17-mark-read-accepted")
     controller.readAccepted.removeAll()
