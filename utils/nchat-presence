@@ -518,6 +518,7 @@ def current_contacts(args):
             continue
         key = (profile, record["u"])
         item = latest.setdefault(key, {"key": key, "record": None, "hidden": False})
+        item["checked_ts"] = max(item.get("checked_ts", 0), record["ts"])
         if record.get("mark") == "hidden":
             item["hidden"] = True
         else:
@@ -706,14 +707,19 @@ def service_contact(person, service):
     return max(candidates, key=lambda item: item['record']['ts'] if item['record'] else 0, default=None)
 
 
+FRESH_MS = 300_000    # a report at most 5 minutes old is fresh
+FUTURE_MS = 60_000    # tolerated clock difference for report times
+LABEL_CELLS = 30      # every status value is written to fit this many cells
+
+
 def report_age(timestamp, now):
     if not timestamp:
         return "No report"
-    if timestamp > now + 60_000:
+    if timestamp > now + FUTURE_MS:
         return "Clock mismatch"
     seconds = max(0, (now - timestamp) // 1000)
     if seconds < 60:
-        return "Just now"
+        return "just now"
     if seconds < 3600:
         return "%dm ago" % (seconds // 60)
     if seconds < 86400:
@@ -721,45 +727,93 @@ def report_age(timestamp, now):
     return "%dd ago" % (seconds // 86400)
 
 
-def readable_seen(timestamp, now):
-    if timestamp in (None, -1, 0):
-        return "Unavailable"
-    if timestamp == 1:
-        return "Within last month"
-    if timestamp == 2:
-        return "Within last week"
-    seen = datetime.datetime.fromtimestamp(timestamp / 1000).astimezone()
+def last_seen_phrases(seen, now):
+    """The platform's exact last-seen time, with and without the clock time.
+    The year appears only for other years."""
+    moment = datetime.datetime.fromtimestamp(seen / 1000).astimezone()
     today = datetime.datetime.fromtimestamp(now / 1000).astimezone().date()
-    if seen.date() == today:
-        return "Today " + seen.strftime("%H:%M")
-    if seen.date() == today - datetime.timedelta(days=1):
-        return "Yesterday " + seen.strftime("%H:%M")
-    return seen.strftime("%d %b %Y, %H:%M")
+    if moment.date() == today:
+        day = "today"
+    elif moment.date() == today - datetime.timedelta(days=1):
+        day = "yesterday"
+    elif moment.year == today.year:
+        day = moment.strftime("%d %b")
+    else:
+        day = moment.strftime("%d %b %Y")
+    return "Last seen %s %s" % (day, moment.strftime("%H:%M")), "Last seen " + day
 
 
 def readable_report(timestamp):
     return datetime.datetime.fromtimestamp(timestamp / 1000).astimezone().strftime('%a %d %b, %H:%M:%S %Z')
 
 
-def current_fields(item, now):
-    record = item["record"]
-    if item["hidden"]:
-        return "Unavailable", "Unavailable", "No fresh report"
+def status_report(item, now):
+    """Describe one account's latest report without claiming it is current.
+
+    Returns dict(labels, panel, checked): labels are list values, fullest
+    first, each within LABEL_CELLS where possible (narrower screens take a
+    later, shorter one); panel is the details-panel wording; checked is the
+    poll observation time (None when there is no usable one)."""
+    if item is None:
+        return dict(labels=['—'], panel='— no contact in this view', checked=None)
+    record = item['record']
+    checked = max(item.get('checked_ts') or 0, record['ts'] if record else 0) or None
+    if item['hidden']:
+        return dict(labels=['Unavailable'], panel='Unavailable', checked=checked)
     if record is None:
-        return 'No report', 'Unavailable', 'No report'
-    age = report_age(record["ts"], now)
-    if age == "Clock mismatch":
-        return "Unconfirmed", "Unavailable", age
-    fresh = 0 <= now - record["ts"] <= 300_000
-    if record.get("on"):
+        return dict(labels=['No report'], panel='No report', checked=None)
+    if record['ts'] > now + FUTURE_MS:
+        return dict(labels=['Clock mismatch'],
+                    panel='Clock mismatch · report time is ahead of this clock', checked=None)
+    fresh = now - record['ts'] <= FRESH_MS
+    if record.get('on'):
         # A cached heartbeat cannot renew an online claim.
-        state = "Online" if fresh else "Unconfirmed"
-        return state, "—", age
-    if record.get("recent"):
-        return ("Seen recently" if fresh else "Approx. (old)"), "Seen recently", age
-    if record.get("seen", -1) <= 0:
-        return "Unavailable", "Unavailable", age
-    return ("Offline" if fresh else "Offline (old)"), readable_seen(record["seen"], now), age
+        base = 'Reported online' if fresh else 'Was online'
+        return dict(labels=[base + ' · ' + report_age(record['ts'], now), base], panel=base, checked=checked)
+    seen = record.get('seen', -1)
+    if record.get('recent'):
+        forms = ['Seen recently']
+    elif seen == 2:
+        forms = ['Within a week']
+    elif seen == 1:
+        forms = ['Within a month']
+    elif seen <= 0:
+        return dict(labels=['Unavailable'], panel='Unavailable', checked=checked)
+    else:
+        forms = list(last_seen_phrases(seen, now))
+    if fresh:
+        labels = forms
+    else:
+        # Keep "stale" longer than the clock time; drop it only last.
+        labels = [form + ' · stale' for form in forms] + forms[-1:]
+    labels = [label for label in labels if text_cells(label) <= LABEL_CELLS] or labels[-1:]
+    return dict(labels=labels, panel=labels[0], checked=checked)
+
+
+def status_label(item, now, cells=LABEL_CELLS):
+    """The fullest status value that fits; clipped only as a last resort."""
+    labels = status_report(item, now)['labels']
+    for label in labels:
+        if text_cells(label) <= cells:
+            return label
+    return fit_screen(labels[-1], cells)
+
+
+def status_detail(platform, item, now, width):
+    """Details-panel line: the platform's status, then when nchat checked."""
+    report = status_report(item, now)
+    if item is None:
+        return platform + ' ' + report['panel']
+    detail = platform + ' ' + item['identifier'] + ' · ' + report['panel']
+    if report['checked']:
+        detail += ' · Checked ' + report_age(report['checked'], now)
+        if width >= 120:
+            detail += ' (' + readable_report(report['checked']) + ')'
+    return detail
+
+
+def text_cells(text):
+    return sum(max(0, _libc.wcwidth(char)) for char in screen_text(text))
 
 
 _libc = ctypes.CDLL(ctypes.util.find_library("c") or None)
@@ -881,21 +935,7 @@ def current_heading(width):
 
 
 def service_summary(person, service, now, width):
-    item = service_contact(person, service)
-    if item is None:
-        return '—'
-    state, seen, age = current_fields(item, now)
-    if state == 'Offline':
-        text = 'Seen ' + seen
-    elif state == 'Offline (old)':
-        text = 'Old · ' + seen
-    elif state in ('Unavailable', 'No report'):
-        return state
-    else:
-        text = state + ' · ' + age
-    if width >= 36 and state.startswith('Offline'):
-        text += ' · ' + age
-    return text
+    return status_label(service_contact(person, service), now, min(width, LABEL_CELLS))
 
 
 def current_lines(contacts, width, now):
@@ -920,7 +960,7 @@ def print_current(args):
     rows = current_rows(current_people(args), args.pattern, 'All')
     print('NCHAT  ·  Latest reported status')
     print('Local cache  ·  ' + datetime.datetime.now().astimezone().strftime('%d %b %Y %H:%M %Z'))
-    print('Reports older than 5 minutes are labelled old or unconfirmed.\n')
+    print('Reports older than 5 minutes: online ones read "Was online", others are marked stale.\n')
     if not rows:
         print('No contacts match.' if args.pattern else 'No status reports available yet.')
         return
@@ -1042,7 +1082,8 @@ def interval_lines(interval, width, now):
     date = start_date.strftime('%d %b %Y')
     start = short_time(interval['start_ts'], now) if interval['start_ts'] else 'Unknown'
     prefix = '* ' if interval['end_kind'] == 'last_seen' else '  '
-    end, end_date = 'Not recorded', None
+    # An open run has had no offline report yet; never call it ongoing.
+    end, end_date = ('No end observed' if interval['end_kind'] == 'open' else 'End unknown'), None
     if interval['end_kind'] in ('exact', 'last_seen'):
         end = short_time(interval['end_ts'], now)
         end_date = datetime.datetime.fromtimestamp(interval['end_ts'] / 1000).astimezone()
@@ -1112,7 +1153,7 @@ def browse_person(win, args, person):
         put(0, ' ' + history_header(person, now, width - 2), curses.A_BOLD)
         put(1, ' Online periods and last-seen reports · newest first')
         put(2, ' Could not read some records · retrying automatically' if refresh_error else
-            ' Local times · Live · updated ' + (loaded_at.strftime('%H:%M:%S %Z') if loaded_at else '—')
+            ' Local times · Auto-refresh · updated ' + (loaded_at.strftime('%H:%M:%S %Z') if loaded_at else '—')
             + (' · Some records were skipped' if skipped else ''),
             curses.A_DIM)
         if row_height == 1:
@@ -1242,7 +1283,7 @@ def pick_person_link(win, source, people):
             selected, top = 0, 0
 
 
-IDLE_NOTE = 'Live updates · m links contacts · u removes manual links'
+IDLE_NOTE = 'Reported status, not live presence · m links contacts · u removes manual links'
 NOTE_MIN_SECONDS = 3.0   # an action note survives refreshes and keys this long
 NOTE_MAX_SECONDS = 8.0   # and then clears by itself
 
@@ -1278,6 +1319,10 @@ def refresh_status(kinds):
     if 'links' in kinds:
         parts.append('Saved links unreadable · showing automatic matches')
     return ' · '.join(parts) or IDLE_NOTE
+
+
+def people_count(count):
+    return '1 person' if count == 1 else '%d people' % count
 
 
 def browse_current(win, args):
@@ -1343,8 +1388,9 @@ def browse_current(win, args):
                 except curses.error:
                     pass  # A terminal resize can race drawing.
 
-        put(0, ' NCHAT  /  Latest status', curses.A_BOLD)
-        put(1, ' Live · updated ' + (loaded_at.strftime('%H:%M:%S %Z') if loaded_at else '—') + ' · ' + str(len(rows)) + ' people · >5m = old')
+        put(0, ' NCHAT  /  Latest reported status', curses.A_BOLD)
+        put(1, ' Auto-refresh · updated ' + (loaded_at.strftime('%H:%M:%S %Z') if loaded_at else '—')
+            + ' · ' + people_count(len(rows)) + ' · >5 min old = stale')
         label = 'SEARCH name/number  ' + query + '_' if searching else (
             ('ALL PEOPLE' if service == 'All' else 'WITH ' + service.upper()) + ' · ' +
             ('Find ' + query if query else '/ or Ctrl+F to search names/numbers'))
@@ -1365,12 +1411,8 @@ def browse_current(win, args):
             put(height - 6, ' ' + person['name'] + ' · ' + match, curses.A_BOLD)
             for offset, platform in enumerate(('Telegram', 'WhatsApp')):
                 item = service_contact(person, platform)
-                detail = platform + ' — no contact in this view'
+                detail = status_detail(platform, item, now, width)
                 if item:
-                    state, seen, age = current_fields(item, now)
-                    detail = platform + ' ' + item['identifier'] + ' · ' + state + ' · seen ' + seen + ' · report ' + age
-                    if width >= 120 and item['record']:
-                        detail += ' · ' + readable_report(item['record']['ts'])
                     others = sum(value['service'] == platform for value in person['members']) - 1
                     if others:
                         detail += ' · +' + str(others) + ' accounts'

@@ -86,6 +86,67 @@ def check_no_colour(output):
               'Terminal output sets a colour: %r' % match.group(0))
 
 
+def vocabulary_checks():
+    """Every status value of the approved table, at a fixed local noon so
+    today/yesterday/year logic is independent of when and where tests run."""
+    noon = app.datetime.datetime(2026, 12, 27, 12, 0)
+    now = int(noon.timestamp() * 1000)
+    local = lambda *parts: int(app.datetime.datetime(*parts).timestamp() * 1000)
+    minute = 60_000
+
+    def item(ts=None, hidden=False, **record):
+        value = None if ts is None else dict(dict(ts=ts, u='x', on=0, seen=-1, recent=0), **record)
+        return dict(record=value, hidden=hidden, identifier='1001', checked_ts=ts or 0)
+
+    fresh, stale = now - 2 * minute, now - 18 * minute
+    table = [
+        (item(fresh, on=1), 'Reported online · 2m ago'),
+        (item(now - 30_000, on=1), 'Reported online · just now'),
+        (item(now + 30_000, on=1), 'Reported online · just now'),   # within the 60 s tolerance
+        (item(stale, on=1), 'Was online · 18m ago'),
+        (item(now - 3 * 3600_000, on=1), 'Was online · 3h ago'),
+        (item(now + 120_000, on=1), 'Clock mismatch'),
+        (item(now + 120_000, seen=local(2026, 12, 27, 0, 51)), 'Clock mismatch'),
+        (item(fresh, seen=local(2026, 12, 27, 0, 51)), 'Last seen today 00:51'),
+        (item(fresh, seen=local(2026, 12, 25, 23, 35)), 'Last seen 25 Dec 23:35'),
+        (item(stale, seen=local(2026, 12, 25, 23, 35)), 'Last seen 25 Dec 23:35 · stale'),
+        (item(fresh, seen=local(2026, 12, 26, 23, 35)), 'Last seen yesterday 23:35'),
+        (item(stale, seen=local(2026, 12, 26, 23, 35)), 'Last seen yesterday · stale'),
+        (item(fresh, seen=local(2025, 11, 22, 2, 13)), 'Last seen 22 Nov 2025 02:13'),
+        (item(stale, seen=local(2025, 11, 22, 2, 13)), 'Last seen 22 Nov 2025 · stale'),
+        (item(fresh, recent=1), 'Seen recently'),
+        (item(stale, recent=1), 'Seen recently · stale'),
+        (item(fresh, seen=2), 'Within a week'),
+        (item(stale, seen=1), 'Within a month · stale'),
+        (item(fresh, seen=-1), 'Unavailable'),
+        (item(stale, seen=0), 'Unavailable'),
+        (item(fresh, hidden=True, on=1), 'Unavailable'),
+        (item(), 'No report'),
+        (None, '—'),
+    ]
+    for value, expected in table:
+        label = app.status_label(value, now)
+        check(label == expected, 'Status label %r, expected %r' % (label, expected))
+        check(app.text_cells(label) <= 30, 'Status label exceeds 30 cells: %r' % label)
+        detail = app.status_detail('Telegram', value, now, 100)
+        check('seen Seen' not in detail and 'seen —' not in detail and not re.search('· report (just|[0-9])', detail),
+              'Details panel mixes poll and platform times: %r' % detail)
+    # Narrow cells drop the time before "stale", and "stale" before clipping.
+    old = item(stale, seen=local(2026, 12, 25, 23, 35))
+    check(app.status_label(old, now, 24) == 'Last seen 25 Dec · stale', 'Time was not dropped before stale')
+    check(app.status_label(old, now, 20) == 'Last seen 25 Dec', 'Stale was not dropped last')
+    check(app.status_label(old, now, 10).endswith('…'), 'A too-narrow cell is not clipped visibly')
+    detail = app.status_detail('WhatsApp', item(now - 4 * minute, seen=local(2026, 12, 27, 0, 51)), now, 100)
+    check(detail == 'WhatsApp 1001 · Last seen today 00:51 · Checked 4m ago', 'Panel wording: %r' % detail)
+    detail = app.status_detail('Telegram', item(fresh, on=1), now, 100)
+    check(detail == 'Telegram 1001 · Reported online · Checked 2m ago', 'Panel wording: %r' % detail)
+    detail = app.status_detail('Telegram', dict(item(stale, seen=-1), hidden=True, checked_ts=fresh), now, 100)
+    check(detail.endswith('Unavailable · Checked 2m ago'), 'Hidden panel ignores the marker time: %r' % detail)
+    check('Checked' not in app.status_detail('Telegram', item(), now, 100), 'No report claims a check')
+    check('(' in app.status_detail('Telegram', item(fresh, on=1), now, 120), 'Wide panel lacks the report time')
+    check(app.people_count(1) == '1 person' and app.people_count(2) == '2 people', 'People count grammar')
+
+
 def terminal_check(args, width, interrupt=False, linking=False, history_query='jamie'):
     child, master = pty.fork()
     if child == 0:
@@ -107,9 +168,9 @@ def terminal_check(args, width, interrupt=False, linking=False, history_query='j
                     except OSError:
                         break
         deadline = time.monotonic() + 2
-        while b'Latest status' not in output and time.monotonic() < deadline:
+        while b'Latest reported status' not in output and time.monotonic() < deadline:
             read_for(.05)
-        check(b'Latest status' in output, 'Normal CLI did not open the status screen')
+        check(b'Latest reported status' in output, 'Normal CLI did not open the status screen')
         if linking:
             preference = Path(args.appdir) / 'presence-contact-links.json'
             os.write(master, b'm')
@@ -136,7 +197,7 @@ def terminal_check(args, width, interrupt=False, linking=False, history_query='j
         history = output[history_start:]
         check(b'Online activity' in history and b'DURATION' in history and b'SERVICE' in history,
               'Native history view misses the contact, date table or service heading')
-        check((b'Unknown' if history_query == 'alex' else b'Not recorded') in history
+        check((b'Unknown' if history_query == 'alex' else b'No end observed') in history
               and b'Telegram' in history, 'Native history view hides missing starts/ends or full service names')
         fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack('HHHH', 24, 40, 0, 0))
         os.kill(child, signal.SIGWINCH)
@@ -190,11 +251,11 @@ def terminal_live_check():
                         output.extend(os.read(master, 65536))
                 check(False, 'Live terminal did not display ' + repr(text))
 
-            wait_for(b'Latest status')
+            wait_for(b'Latest reported status')
             checkpoint = len(output)
             with path.open('a') as stream:
                 stream.write(json.dumps(dict(ts=base + 60_000, u='100', on=1, seen=-1)) + '\n')
-            wait_for(b'Online', checkpoint)  # No key press or refresh command.
+            wait_for(b'Reported online', checkpoint)  # No key press or refresh command.
             os.write(master, b'\n')
             wait_for(b'Online activity')
             checkpoint = len(output)
@@ -256,22 +317,20 @@ with tempfile.TemporaryDirectory(prefix='nchat-current-ui-') as temporary:
     people = app.current_people(args)
     by_name = {item['name']: item for item in contacts}
     check(len(contacts) == 7, 'Accounts or duplicate names were merged')
-    check(app.current_fields(by_name['Jamie'], now)[0] == 'Unconfirmed', 'Heartbeat renewed stale online status')
+    check(app.status_label(by_name['Jamie'], now) == 'Was online · 15m ago', 'Heartbeat renewed stale online status')
     check(by_name['Jamie']['record']['ts'] == now - 900_000, 'Report age uses a heartbeat timestamp')
-    check(app.current_fields(by_name['Fresh'], now)[0] == 'Online', 'Fresh online report missing')
+    check(app.status_label(by_name['Fresh'], now) == 'Reported online · just now', 'Fresh online report missing')
     boundary = dict(by_name['Fresh'], record=dict(by_name['Fresh']['record'], ts=now - 300_000))
-    check(app.current_fields(boundary, now)[0] == 'Online', 'Five-minute boundary changed')
+    check(app.status_label(boundary, now).startswith('Reported online'), 'Five-minute boundary changed')
     boundary['record']['ts'] -= 1
-    check(app.current_fields(boundary, now)[0] == 'Unconfirmed', 'Expired online report remains fresh')
-    check(app.current_fields(by_name['Hidden'], now)[:2] == ('Unavailable', 'Unavailable'), 'Hidden record exposed old state')
-    check(app.current_fields(by_name['Recent'], now)[0] == 'Seen recently', 'Coarse status became offline')
+    check(app.status_label(boundary, now).startswith('Was online'), 'Expired online report remains fresh')
+    check(app.status_label(by_name['Hidden'], now) == 'Unavailable', 'Hidden record exposed old state')
+    check(app.status_label(by_name['Recent'], now) == 'Seen recently', 'Coarse status became offline')
     check(app.report_age(now + 120_000, now) == 'Clock mismatch', 'Future timestamps treated as fresh')
     future = dict(by_name['Jamie'], record=dict(by_name['Jamie']['record'], ts=now + 120_000, on=0))
-    check(app.current_fields(future, now)[0] == 'Unconfirmed', 'Future offline sample claims a current state')
+    check(app.status_label(future, now) == 'Clock mismatch', 'Future offline sample claims a current state')
     check(app.report_age(now - 90_000, now) == '1m ago', 'Report age is unreadable')
-    check(app.readable_seen(2, now) == 'Within last week', 'Coarse last-seen timestamp corrupted')
-    check(app.readable_seen(1, now) == 'Within last month', 'Monthly last-seen sentinel corrupted')
-    check('Yesterday' in app.readable_seen(now - 86_400_000, now), 'Yesterday formatting missing')
+    vocabulary_checks()
     check(len(app.current_rows(people, 'alex', 'All')) == 2, 'Same-name people were silently joined')
     check(len(app.current_rows(people, 'alex', 'Telegram')) == 1, 'Service filter leaks rows')
     for width in (1, 12, 26, 40, 80, 120):
@@ -287,6 +346,8 @@ with tempfile.TemporaryDirectory(prefix='nchat-current-ui-') as temporary:
     text = output.getvalue()
     check('WHATSAPP' in text and 'TELEGRAM' in text and 'Jamie' in text, 'Grouped plain view missing names')
     check('samples' not in text and 'heartbeats' not in text and '@s.whatsapp.net' not in text, 'Current rows contain historical clutter')
+    check('Latest reported status' in text and 'Was online' in text and 'Reported online' in text
+          and 'Unconfirmed' not in text and 'Old ·' not in text, 'Plain output keeps the old vocabulary')
     for width in (40, 80, 120):
         keys = ['j', '\t', '/', 'j', 'a', 'm', 'i', 'e', '\n', '\x1b', 'G', 'g', 'r', curses.KEY_NPAGE, 'q']
         window = Window(keys, width)
@@ -295,7 +356,8 @@ with tempfile.TemporaryDirectory(prefix='nchat-current-ui-') as temporary:
         frames = ['\n'.join(value[0] for _, value in sorted(frame.items())) for frame in window.frames]
         check('WHATSAPP' in frames[2] and 'Jamie' not in frames[2], 'Tab does not filter the service')
         check(any('jamie_' in frame for frame in frames), 'Search does not update as typed')
-        check(any('Live' in frame and 'updated' in frame for frame in frames), 'Live refresh indicator missing')
+        check(any('Auto-refresh · updated' in frame for frame in frames), 'Auto-refresh indicator missing')
+        check(not any('Live' in frame for frame in frames), 'The list still claims to be live')
         check(any('Alex' in frame and '123' in frame for frame in frames), 'Selected identity detail missing')
         for frame in window.frames:
             check('q Quit' in frame[23][0], 'Quit help is clipped or absent')
@@ -420,8 +482,13 @@ with tempfile.TemporaryDirectory(prefix='nchat-current-ui-') as temporary:
     narrow = app.interval_lines(crossing, 25, midnight)
     check('00:00:06' in narrow[1] and 'ends 10 Nov' in narrow[2], 'Narrow midnight crossing loses the end date')
     missing = app.interval_lines(dict(crossing, end_ts=None, end_kind='open'), 79, midnight)
-    check('Not recorded' in missing[0] and 'Unknown' in missing[0] and 'open?' not in missing[0],
-          'Missing end implies a live online claim or an estimated duration')
+    check('No end observed' in missing[0] and 'Unknown' in missing[0] and 'open?' not in missing[0],
+          'Open interval implies a live online claim or an estimated duration')
+    for kind in ('unknown', 'hidden'):
+        lost = app.interval_lines(dict(crossing, end_ts=None, end_kind=kind), 79, midnight)
+        check('End unknown' in lost[0] and 'No end observed' not in lost[0], 'A lost interval end looks open')
+        lost = app.interval_lines(dict(crossing, end_ts=None, end_kind=kind), 30, midnight)
+        check('→ End unknown' in lost[1], 'Narrow history hides a lost interval end')
     point_person = dict(alex_person, name='Last-seen fixture')
     window = Window(['q'], 80, 24)
     with patch.object(app, 'person_intervals', return_value=[dict(points[-1], service='WhatsApp')]):
@@ -441,7 +508,7 @@ with tempfile.TemporaryDirectory(prefix='nchat-current-ui-') as temporary:
     check('Online periods' in frames[0], 'Person table missing its heading')
     check(any('DATE' in frame and 'START' in frame and 'DURATION' in frame and 'SERVICE' in frame
               for frame in frames), 'Wide table lacks meaningful column headings')
-    check(any('~15m' in frame and 'Not recorded' in frame and 'WhatsApp' in frame for frame in frames),
+    check(any('~15m' in frame and 'No end observed' in frame and 'WhatsApp' in frame for frame in frames),
           'History rows hide known durations or unknown ends')
     check('~ = estimated duration' in frames[-1] and 'q/Esc Back' in frames[-1]
           and 'of 2 entries' in frames[-1], 'History lacks interpretation, position or exit controls')
@@ -465,7 +532,8 @@ with tempfile.TemporaryDirectory(prefix='nchat-current-ui-') as temporary:
         app.browse_current(window, args)
     frames = ['\n'.join(value[0] for _, value in sorted(frame.items())) for frame in window.frames]
     check(any('Online periods' in frame for frame in frames), 'Enter does not open the online table')
-    check('Latest status' in frames[-1], 'Back from the table does not restore the list')
+    check('Latest reported status' in frames[-1], 'Back from the table does not restore the list')
+    check('Auto-refresh · updated' in frames[1], 'History does not say it refreshes automatically')
     # No colour at all, NO_COLOR or not: the screens never touch colour
     # state (the real-terminal checks also scan the output for colour SGR).
     for environment in ({'NO_COLOR': '1'}, {}):
@@ -578,7 +646,7 @@ with tempfile.TemporaryDirectory(prefix='nchat-current-ui-') as temporary:
          patch.object(app.time, 'monotonic', side_effect=iter(range(1000))), \
          patch.object(curses, 'curs_set'):
         app.browse_current(window, args)
-    check(reloads.call_count == 2 and 'Live updates' in window.frames[2][21][0],
+    check(reloads.call_count == 2 and window.frames[2][21][0] == ' ' + app.IDLE_NOTE,
           'Automatic retry needs another file change to recover after a temporary read failure')
     inserted = dict(people[0], key=(('Telegram_new', '9000'),), name='A new person')
     window = Window(['j', 'q'], 120)
@@ -643,8 +711,8 @@ with tempfile.TemporaryDirectory(prefix='nchat-current-ui-') as temporary:
     check(len(combined) == 1 and len(combined[0]['members']) == 2, 'A matching phone did not produce one person')
     check(app.service_contact(combined[0], 'Telegram')['record']['on'] == 1,
           'Telegram observation was overwritten by WhatsApp')
-    check('Unconfirmed' in app.service_summary(combined[0], 'Telegram', now, 40)
-          and 'Online' in app.service_summary(combined[0], 'WhatsApp', now, 40),
+    check('Was online' in app.service_summary(combined[0], 'Telegram', now, 40)
+          and 'Reported online' in app.service_summary(combined[0], 'WhatsApp', now, 40),
           'Service columns conflate stale and fresh online reports')
     for width in (44, 64, 80, 120):
         paired = app.current_lines(combined, width, now)
@@ -787,7 +855,7 @@ with tempfile.TemporaryDirectory(prefix='nchat-current-ui-') as temporary:
     with patch.object(app, 'current_contacts', return_value=[by_name['Jamie']]):
         hydrated = app.current_people(phone_args)
     counterpart = app.service_contact(hydrated[0], 'WhatsApp')
-    check(counterpart and counterpart['record'] is None and app.current_fields(counterpart, now)[0] == 'No report',
+    check(counterpart and counterpart['record'] is None and app.status_label(counterpart, now) == 'No report',
           'Linked unsampled contact is missing or claims an observation')
     with contextlib.redirect_stdout(io.StringIO()) as output:
         app.print_current(phone_args)
