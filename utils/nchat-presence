@@ -84,8 +84,29 @@ def clean(text):
     return "".join(out)
 
 
-def warn(message):
+_warning_kinds = None
+
+
+def warn(message, kind="read"):
+    """Print a warning. kind tells the status screen whether it can recover
+    by retrying ("read") or will see the same thing again until the file
+    changes ("skipped" records, unreadable "links")."""
     print("%s: warning: %s" % (PROGRAM, clean(message)), file=sys.stderr)
+    if _warning_kinds is not None:
+        _warning_kinds.add(kind)
+
+
+@contextlib.contextmanager
+def collected_warnings():
+    """Silence warnings and collect their kinds for the status screen."""
+    global _warning_kinds
+    previous, kinds = _warning_kinds, set()
+    _warning_kinds = kinds
+    try:
+        with contextlib.redirect_stderr(io.StringIO()):
+            yield kinds
+    finally:
+        _warning_kinds = previous
 
 
 def load_contacts(appdir, profile):
@@ -259,7 +280,7 @@ def iter_records(directory, profile_filter=None, since=None, until=None):
                 try:
                     line = raw.decode("utf-8").strip()
                 except UnicodeDecodeError:
-                    warn("%s:%d is not valid UTF-8; skipping" % (path, line_number))
+                    warn("%s:%d is not valid UTF-8; skipping" % (path, line_number), "skipped")
                     continue
                 if not line:
                     continue
@@ -268,7 +289,7 @@ def iter_records(directory, profile_filter=None, since=None, until=None):
                 except (json.JSONDecodeError, ValueError, RecursionError):
                     continue  # torn tail or pathological nesting
                 if not valid_record(record):
-                    warn("skipping malformed record in %s:%d" % (path, line_number))
+                    warn("skipping malformed record in %s:%d" % (path, line_number), "skipped")
                     continue
                 # Date bounds apply to every record kind, markers included.
                 if since is not None and record["ts"] < since:
@@ -618,7 +639,7 @@ def current_people(args, include_cached=False):
     try:
         links = read_contact_links(args)
     except (OSError, ValueError) as error:
-        warn(str(error) + '. Showing automatic matches.')
+        warn(str(error) + '. Showing automatic matches.', 'links')
         links = []
     wanted = {identity for pair in links for identity in pair}
     present = {item['key'] for item in contacts}
@@ -1049,7 +1070,7 @@ def browse_person(win, args, person):
     win.timeout(1000)
     intervals, scroll = [], 0
     loaded_at, loaded_revision = None, None
-    next_check, refresh_requested, refresh_error = 0, True, False
+    next_check, refresh_requested, refresh_error, skipped = 0, True, False, False
 
     def put(y, text, attribute=0):
         if 0 <= y < height and width > 1:
@@ -1065,7 +1086,7 @@ def browse_person(win, args, person):
                 revision = presence_revision(args)
                 if refresh_requested or revision != loaded_revision:
                     anchor = intervals[scroll] if 0 < scroll < len(intervals) else None
-                    with contextlib.redirect_stderr(io.StringIO()) as errors:
+                    with collected_warnings() as kinds:
                         updated = person_intervals(person, args)
                     intervals = updated
                     if anchor:
@@ -1073,7 +1094,10 @@ def browse_person(win, args, person):
                                        if (item['service'], item['start_ts'] or item['end_ts']) ==
                                        (anchor['service'], anchor['start_ts'] or anchor['end_ts'])), scroll)
                     loaded_at = datetime.datetime.now().astimezone()
-                    refresh_error = bool(errors.getvalue())
+                    # Malformed lines stay malformed until the file changes;
+                    # only read failures are worth retrying every second.
+                    refresh_error = 'read' in kinds
+                    skipped = 'skipped' in kinds
                     loaded_revision = None if refresh_error else revision
             except (OSError, SystemExit):
                 refresh_error = True
@@ -1088,7 +1112,8 @@ def browse_person(win, args, person):
         put(0, ' ' + history_header(person, now, width - 2), curses.A_BOLD)
         put(1, ' Online periods and last-seen reports · newest first')
         put(2, ' Could not read some records · retrying automatically' if refresh_error else
-            ' Local times · Live · updated ' + (loaded_at.strftime('%H:%M:%S %Z') if loaded_at else '—'),
+            ' Local times · Live · updated ' + (loaded_at.strftime('%H:%M:%S %Z') if loaded_at else '—')
+            + (' · Some records were skipped' if skipped else ''),
             curses.A_DIM)
         if row_height == 1:
             put(4, '  ' + ' │ '.join(pad_screen(value, size) for value, size in
@@ -1217,6 +1242,44 @@ def pick_person_link(win, source, people):
             selected, top = 0, 0
 
 
+IDLE_NOTE = 'Live updates · m links contacts · u removes manual links'
+NOTE_MIN_SECONDS = 3.0   # an action note survives refreshes and keys this long
+NOTE_MAX_SECONDS = 8.0   # and then clears by itself
+
+
+class Notes:
+    """The note line: a status that tracks the latest refresh, overlaid by
+    short action notes. An action note is readable for NOTE_MIN_SECONDS
+    whatever refreshes happen; after that the next key or NOTE_MAX_SECONDS
+    clears it, so it never describes an action long past."""
+
+    def __init__(self, status):
+        self.status, self.text, self.shown_at = status, None, 0.0
+
+    def say(self, text):
+        self.text, self.shown_at = text, time.monotonic()
+
+    def key_pressed(self):
+        if self.text and time.monotonic() - self.shown_at >= NOTE_MIN_SECONDS:
+            self.text = None
+
+    def current(self):
+        if self.text and time.monotonic() - self.shown_at >= NOTE_MAX_SECONDS:
+            self.text = None
+        return self.text or self.status
+
+
+def refresh_status(kinds):
+    if 'read' in kinds:
+        return 'Some cache records could not be read · retrying automatically'
+    parts = []
+    if 'skipped' in kinds:
+        parts.append('Some records were skipped')
+    if 'links' in kinds:
+        parts.append('Saved links unreadable · showing automatic matches')
+    return ' · '.join(parts) or IDLE_NOTE
+
+
 def browse_current(win, args):
     import curses
     if hasattr(curses, 'set_escdelay') and 'ESCDELAY' not in os.environ:
@@ -1231,32 +1294,29 @@ def browse_current(win, args):
     query, service, searching, selection, top = args.pattern, 'All', False, 0, 0
     loaded_at, loaded_revision = None, None
     next_check, refresh_requested = 0, True
-    note = 'Live updates · m links contacts · u removes manual links'
+    notes = Notes(IDLE_NOTE)
     while True:
         if refresh_requested or time.monotonic() >= next_check:
             next_check = time.monotonic() + 1
-            errors = io.StringIO()
             try:
                 revision = presence_revision(args)
                 if refresh_requested or revision != loaded_revision:
                     previous = current_rows(contacts, query, service)
                     anchor = previous[min(selection, len(previous) - 1)]['key'] if previous else None
-                    with contextlib.redirect_stderr(errors):
+                    with collected_warnings() as kinds:
                         updated = current_people(args)
                     contacts = updated
                     visible = current_rows(contacts, query, service)
                     selection = next((i for i, item in enumerate(visible)
                                       if anchor and set(anchor).intersection(item['key'])), 0)
                     loaded_at = datetime.datetime.now().astimezone()
-                    if errors.getvalue():
-                        loaded_revision = None
-                        note = 'Some cache records could not be read · retrying automatically'
-                    else:
-                        loaded_revision = revision
-                        note = 'Live updates · m links contacts · u removes manual links'
+                    # Retry read failures every second; skipped records and
+                    # unreadable links stay until their files change.
+                    loaded_revision = None if 'read' in kinds else revision
+                    notes.status = refresh_status(kinds)
             except (OSError, SystemExit):
                 loaded_revision = None
-                note = 'Could not refresh the cache · retrying automatically · r retries now'
+                notes.status = 'Could not refresh the cache · retrying automatically · r retries now'
             refresh_requested = False
         rows = current_rows(contacts, query, service)
         selection = min(selection, max(0, len(rows) - 1))
@@ -1315,7 +1375,7 @@ def browse_current(win, args):
                     if others:
                         detail += ' · +' + str(others) + ' accounts'
                 put(height - 5 + offset, ' ' + detail)
-        put(height - 3, ' ' + note, curses.A_DIM)
+        put(height - 3, ' ' + notes.current(), curses.A_DIM)
         if width < 72:
             put(height - 2, ' / Find name/number  Enter History')
             put(height - 1, ' q Quit  r Refresh  m Link  u Unlink')
@@ -1334,6 +1394,7 @@ def browse_current(win, args):
             if key in ('q', 'Q', '\x03'):
                 return
             continue  # Only resize and quit work until the list fits.
+        notes.key_pressed()
         if searching:
             if key in (curses.KEY_DOWN, curses.KEY_UP, curses.KEY_NPAGE, curses.KEY_PPAGE):
                 searching = False
@@ -1382,30 +1443,30 @@ def browse_current(win, args):
             try:
                 if key == 'm':
                     if all(service_contact(person, value) for value in ('Telegram', 'WhatsApp')):
-                        note = 'Already paired · u unlinks the match first'
+                        notes.say('Already paired · u unlinks the match first')
                         continue
                     with contextlib.redirect_stderr(io.StringIO()):
                         candidates = current_people(args, include_cached=True)
                     target = pick_person_link(win, person, candidates)
                     if target is None:
-                        note = 'Link cancelled'
+                        notes.say('Link cancelled')
                         continue
                     save_contact_link(args, pair=(person['members'][0]['key'], target['members'][0]['key']))
-                    note = 'Contacts linked locally'
+                    notes.say('Contacts linked locally')
                 else:
                     if not person['manual']:
-                        note = 'This row has no manual links to remove'
+                        notes.say('This row has no manual links to remove')
                         continue
                     save_contact_link(args, remove=person['key'])
-                    note = 'Manual links removed'
+                    notes.say('Manual links removed')
                 contacts = current_people(args)
                 visible = current_rows(contacts, query, service)
                 anchor = person['members'][0]['key']
                 selection = next((i for i, value in enumerate(visible) if anchor in value['key']), 0)
             except ValueError as error:
-                note = clean(str(error))
+                notes.say(clean(str(error)))
             except OSError:
-                note = 'Could not save the local link. Check preferences and permissions.'
+                notes.say('Could not save the local link. Check preferences and permissions.')
         elif key in ('r', 'R'):
             refresh_requested = True
 

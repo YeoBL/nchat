@@ -36,6 +36,21 @@ def check(condition, message):
         raise AssertionError(message)
 
 
+class Clock:
+    """A monotonic clock the key script can move forward."""
+    def __init__(self): self.value = 1000.0
+    def __call__(self): return self.value
+    def after(self, seconds, key):
+        def step():
+            self.value += seconds
+            return key
+        return step
+
+
+def frame_text(frame):
+    return '\n'.join(value[0] for _, value in sorted(frame.items()))
+
+
 class Window:
     def __init__(self, keys, width, height=24):
         self.keys = iter(keys)
@@ -52,6 +67,8 @@ class Window:
     def refresh(self): self.frames.append(dict(self.lines))
     def get_wch(self):
         key = next(self.keys)
+        if callable(key):
+            key = key()
         if isinstance(key, Exception):
             raise key
         return key
@@ -508,6 +525,46 @@ with tempfile.TemporaryDirectory(prefix='nchat-current-ui-') as temporary:
     window = Window(['a', '\n', 'x', '\x1b'], 80, 6)
     check(app.pick_person_link(window, alex_person, people) is None, 'Enter linked behind the Enlarge terminal screen')
     check(all('Enlarge terminal' in frame[0][0] for frame in window.frames), 'Small picker is not explained')
+    # A permanently malformed line gives a stable note and no reparse loop.
+    with tempfile.TemporaryDirectory(prefix='nchat-skipped-') as skipped_root:
+        skipped_dir = Path(skipped_root) / 'presence'
+        skipped_dir.mkdir()
+        (skipped_dir / ('history.' + 'Telegram_skip'.encode().hex() + '.jsonl')).write_bytes(
+            (json.dumps(dict(ts=now - 30_000, u='100', on=0, seen=now - 60_000)) + '\n'
+             + '{"ts": "not a number", "u": "100"}\n').encode() + b'\xff\xfe\n')
+        skipped_args = argparse.Namespace(**dict(vars(args), dir=str(skipped_dir), appdir=skipped_root))
+        clock = Clock()
+        window = Window([clock.after(1.5, curses.KEY_RESIZE)] * 4 + ['q'], 80)
+        real_people = app.current_people
+        with patch.object(app, 'current_people', side_effect=real_people) as reloads, \
+             patch.object(app.time, 'monotonic', clock), patch.object(curses, 'curs_set'):
+            app.browse_current(window, skipped_args)
+        notes = [frame[21][0] for frame in window.frames]
+        check(reloads.call_count == 1, 'A malformed line makes the viewer reparse every second')
+        check(all('Some records were skipped' in note and 'retry' not in note for note in notes),
+              'A malformed line does not give a stable skipped-records note: %r' % notes[-1])
+        window = Window(['q'], 80)
+        with patch.object(app.time, 'monotonic', Clock()):
+            app.browse_person(window, skipped_args, app.current_people(skipped_args)[0])
+        check('Some records were skipped' in window.frames[0][2][0] and 'retry' not in window.frames[0][2][0],
+              'History does not report skipped records stably')
+    # Action notes stay readable through error refreshes, then clear.
+    clock = Clock()
+    window = Window(['u', clock.after(1, curses.KEY_RESIZE), clock.after(1, 'k'),
+                     clock.after(2, curses.KEY_RESIZE), clock.after(0.5, 'k'),
+                     'u', clock.after(9, curses.KEY_RESIZE), 'q'], 80)
+    with patch.object(app, 'current_people', return_value=people), \
+         patch.object(app, 'presence_revision', side_effect=[('first',)] + [OSError('synthetic read failure')] * 50), \
+         patch.object(app.time, 'monotonic', clock), patch.object(curses, 'curs_set'):
+        app.browse_current(window, args)
+    notes = [frame[21][0] for frame in window.frames]
+    action = 'no manual links'
+    check('retry' in notes[-1], 'Read failure is not reported')
+    check(all(action in note for note in notes[1:5]),
+          'An action note vanished within its minimum lifetime during error refreshes: %r' % notes[1:5])
+    check(action not in notes[5] and 'retry' in notes[5], 'A stale action note stayed after a later key')
+    check(action in notes[6] and action not in notes[7], 'An action note never expires by itself')
+    # Idle ticks inspect metadata but do not reparse unchanged history.
     window = Window([curses.KEY_RESIZE, curses.KEY_RESIZE, 'q'], 120)
     with patch.object(app, 'current_people', return_value=people) as reloads, \
          patch.object(app, 'presence_revision', return_value=('unchanged',)), \
