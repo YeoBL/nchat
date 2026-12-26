@@ -426,6 +426,17 @@ def find_matches(messages, lines, query):
     return found, marks
 
 
+def reflow_top(anchor, lines, messages):
+    """Find the row containing the old top row's source offset after reflow."""
+    if anchor.msg is None:
+        return 0
+    message = messages[anchor.msg]
+    start = message['_start']
+    candidates = (i for i in range(start, message['_end'])
+                  if lines[i].src == anchor.src and lines[i].kind == anchor.kind and lines[i].off <= anchor.off)
+    return max(candidates, key=lambda i: lines[i].off, default=start)
+
+
 def match_top(lines, messages, row, page):
     """Scroll position for a match: its message's header (and date line)
     at the top, unless the match would then fall below the screen."""
@@ -795,11 +806,17 @@ def viewer(win, title, messages, sizes, back='Back'):
         input_failures = 0
         dirty = True
         if key == curses.KEY_RESIZE:
-            at_end = top+page >= len(lines)
-            lines, images = layout(messages, sizes, *reversed(win.getmaxyx()), cell_ratio())
+            anchor = lines[top]
+            match_in_view = current is not None and top <= matches[current] < top + page
+            new_rows, new_cols = win.getmaxyx()
+            lines, images = layout(messages, sizes, new_cols, new_rows, cell_ratio())
+            new_page = max(1, new_rows - 2)
+            top = min(reflow_top(anchor, lines, messages), max(0, len(lines) - new_page))
+            # Query results stay in source order, so the current match keeps
+            # its index and gets a new row when we rebuild the highlights.
             matches, marks = find_matches(messages, lines, query)
-            if at_end:
-                top = max(0, len(lines)-max(1, win.getmaxyx()[0]-2))
+            if match_in_view and current < len(matches) and not top <= matches[current] < top + new_page:
+                top = match_top(lines, messages, matches[current], new_page)
             continue
         if key_action(key) == 'quit':
             raise KeyboardInterrupt
@@ -1429,6 +1446,33 @@ def image_failure_self_test(root):
     assert 'Transcript stays open' in window.frames[-1].values()
 
 
+def resize_self_test():
+    def narrow(window):
+        window.size = window.size[0], 40
+        return curses.KEY_RESIZE
+
+    day = int(datetime(2026, 12, 26, 9, 5).timestamp() * 1000)
+    messages = [dict(sender='Sender %d' % i, timeSent=day,
+                     text=' '.join('m%03d-%02d' % (i, word) for word in range(28))) for i in range(100)]
+    lines, _ = layout(messages, {}, 120, 12, 0.5)
+    target = next(i for i, row in enumerate(lines) if row.msg == 94 and row.src == 'body' and row.off > 0)
+    word = lines[target].text.split()[0]
+    window = ViewerTestWindow(['k'] * (len(lines) - 10 - target) + [narrow, 'q'], 12, 120)
+    window.run(messages)
+    assert window.frames[-2][1].startswith(word), window.frames[-2]
+    assert word in window.frames[-1][1].split(), window.frames[-1]
+
+    messages = [dict(sender='First', timeSent=day, text='word ' * 100 + 'needle first\n' + 'more\n' * 20),
+                dict(sender='Second', timeSent=day, text='needle second')]
+    window = ViewerTestWindow(['g', '/', *'needle', '\n', narrow, 'n', 'q'], 10, 120)
+    window.run(messages)
+    for frame in window.frames[-3:-1]:
+        assert any('needle first' in text for text in frame.values()), frame
+        assert 'Match 1/2' in frame[9], frame
+    assert any('needle second' in text for text in window.frames[-1].values()), window.frames[-1]
+    assert 'Match 2/2' in window.frames[-1][9], window.frames[-1]
+
+
 def hang_up_self_test(root):
     import pty
     import select
@@ -1641,6 +1685,7 @@ def self_test():
     footer_self_test()
     reading_self_test()
     search_self_test()
+    resize_self_test()
     print('nchat-peek self-test passed (synthetic data only; view-once cached/uncached/legacy previews and downloads hidden)')
 
 
