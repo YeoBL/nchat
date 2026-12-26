@@ -800,17 +800,58 @@ def status_label(item, now, cells=LABEL_CELLS):
     return fit_screen(labels[-1], cells)
 
 
-def status_detail(platform, item, now, width):
-    """Details-panel line: the platform's status, then when nchat checked."""
+def status_detail_parts(platform, item, now, width):
+    """Details-panel parts: the platform's status, then (if any) when nchat
+    checked. Narrow panels put the second part on its own line."""
     report = status_report(item, now)
     if item is None:
-        return platform + ' ' + report['panel']
-    detail = platform + ' ' + item['identifier'] + ' · ' + report['panel']
+        return [platform + ' ' + report['panel']]
+    parts = [platform + ' ' + item['identifier'], report['panel']]
     if report['checked']:
-        detail += ' · Checked ' + report_age(report['checked'], now)
+        checked = 'Checked ' + report_age(report['checked'], now)
         if width >= 120:
-            detail += ' (' + readable_report(report['checked']) + ')'
-    return detail
+            checked += ' (' + readable_report(report['checked']) + ')'
+        parts.append(checked)
+    return parts
+
+
+def status_detail(platform, item, now, width):
+    """Details-panel line: the platform's status, then when nchat checked."""
+    return ' · '.join(status_detail_parts(platform, item, now, width))
+
+
+def first_fit(candidates, width):
+    """The first candidate that fits width cells, else the last one."""
+    for candidate in candidates:
+        if text_cells(candidate) <= width:
+            return candidate
+    return candidates[-1]
+
+
+def panel_lines(person, now, width):
+    """(text, bold) lines of the selected person's details."""
+    match = 'Linked by you' if person['manual'] else 'Phone/account match' if len(person['members']) > 1 else 'Single service'
+    title = ' ' + person['name'] + ' · ' + match
+    if text_cells(title) <= width:
+        lines = [(title, True)]
+    else:
+        lines = [(' ' + fit_screen(person['name'], width - 1), True), ('   ' + match, False)]
+    for platform in SERVICES:
+        item = service_contact(person, platform)
+        parts = status_detail_parts(platform, item, now, width)
+        others = sum(value['service'] == platform for value in person['members']) - 1 if item else 0
+        if others:
+            parts[-1] += ' · +' + str(others) + ' accounts'
+        # Wrap whole parts onto indented lines rather than cutting a value.
+        line = ' ' + parts[0]
+        for part in parts[1:]:
+            if text_cells(line + ' · ' + part) <= width:
+                line += ' · ' + part
+            else:
+                lines.append((line, False))
+                line = '   ' + part
+        lines.append((line, False))
+    return lines
 
 
 def text_cells(text):
@@ -921,37 +962,62 @@ def pad_screen(text, width):
     return text + ' ' * max(0, width - sum(max(0, _libc.wcwidth(char)) for char in text))
 
 
-def person_columns(width):
-    available = width - 8
-    name = min(32, available // 3)
+SERVICES = ('Telegram', 'WhatsApp')
+NAME_MIN, NAME_MAX = 12, 60   # name column cells; it grows to 30% of the width
+
+
+def list_layout(contacts, width, now):
+    """('table', (name, telegram, whatsapp)) when every status value fits
+    its column whole, else ('cards', None). The name column takes about 30%
+    (at most NAME_MAX cells, less when status values need the room) and the
+    two services split the rest equally."""
+    need = max([len('TELEGRAM')] + [text_cells(status_label(service_contact(person, service), now))
+                                    for person in contacts for service in SERVICES])
+    available = width - 8   # '  ' + ' │ ' + ' │ '
+    name = min(NAME_MAX, width * 3 // 10)
+    if (available - name) // 2 < need:
+        name = max(NAME_MIN, available - 2 * need)
     telegram = (available - name) // 2
-    return name, telegram, available - name - telegram
+    if name < NAME_MIN or telegram < need:
+        return ('cards', None)
+    return ('table', (name, telegram, available - name - telegram))
 
 
-def current_heading(width):
-    if width < 44:
-        return ' CONTACT · TG / WA'
+def card_prefix(service, width):
+    """Full service names when a whole 30-cell value still fits beside them."""
+    if width >= 14 + LABEL_CELLS:
+        return '    ' + service.ljust(10)
+    return '    ' + ('TG ' if service == 'Telegram' else 'WA ')
+
+
+def current_heading(width, layout):
+    if layout[0] == 'cards':
+        return ' CONTACT · TELEGRAM / WHATSAPP' if width >= 14 + LABEL_CELLS else ' CONTACT · TG / WA'
     return '  ' + ' │ '.join(pad_screen(label, size) for label, size in
-                            zip(('CONTACT', 'TELEGRAM', 'WHATSAPP'), person_columns(width)))
+                            zip(('CONTACT', 'TELEGRAM', 'WHATSAPP'), layout[1]))
 
 
 def service_summary(person, service, now, width):
     return status_label(service_contact(person, service), now, min(width, LABEL_CELLS))
 
 
-def current_lines(contacts, width, now):
+def current_lines(contacts, width, now, layout=None):
+    """Display lines (text, person key, kind): one table row per person, or a
+    three-line card per person when the table would cut status values."""
+    layout = layout or list_layout(contacts, width, now)
     lines = []
     for person in contacts:
-        if width >= 44:
-            sizes = person_columns(width)
+        if layout[0] == 'table':
+            sizes = layout[1]
             values = (person['name'], service_summary(person, 'Telegram', now, sizes[1]),
                       service_summary(person, 'WhatsApp', now, sizes[2]))
             text = '  ' + ' │ '.join(pad_screen(value, size) for value, size in zip(values, sizes))
             lines.append((text, person['key'], 'person'))
         else:
-            lines.append(('  ' + person['name'], person['key'], 'person'))
-            for service, label in [('Telegram', 'TG'), ('WhatsApp', 'WA')]:
-                text = '    ' + label + ' ' + service_summary(person, service, now, width - 7)
+            lines.append(('  ' + fit_screen(person['name'], width - 2), person['key'], 'person'))
+            for service in SERVICES:
+                prefix = card_prefix(service, width)
+                text = prefix + service_summary(person, service, now, width - len(prefix))
                 lines.append((text, person['key'], 'person'))
     return lines
 
@@ -965,8 +1031,9 @@ def print_current(args):
     if not rows:
         print('No contacts match.' if args.pattern else 'No status reports available yet.')
         return
-    print(current_heading(100))
-    for text, _, _ in current_lines(rows, 100, now):
+    layout = list_layout(rows, 100, now)
+    print(current_heading(100, layout))
+    for text, _, _ in current_lines(rows, 100, now, layout):
         print(fit_screen(text, 100))
 
 
@@ -1209,7 +1276,7 @@ def show_help(win):
 
         tiny = height < 6 or width < 26
         if tiny:
-            put(0, 'Esc Close · Enlarge terminal')
+            put(0, first_fit(['Esc Close · Enlarge terminal', 'Esc Close · Too small', 'Esc Close'], width - 1))
         else:
             for y, (text, bold) in enumerate(lines[scroll:scroll + body]):
                 put(y, text, curses.A_BOLD if bold else 0)
@@ -1284,11 +1351,18 @@ def browse_person(win, args, person):
         scroll = max(0, min(scroll, max(0, len(intervals) - page)))
         win.erase()
         put(0, ' ' + history_header(person, now, width - 2), curses.A_BOLD)
-        put(1, ' Online periods and last-seen reports · newest first')
-        put(2, ' Could not read some records · retrying automatically' if refresh_error else
-            ' Local times · Auto-refresh · updated ' + (loaded_at.strftime('%H:%M:%S %Z') if loaded_at else '—')
-            + (' · Some records were skipped' if skipped else ''),
-            curses.A_DIM)
+        put(1, first_fit([' Online periods and last-seen reports · newest first',
+                          ' Online periods · newest first'], width - 1))
+        clock = loaded_at.strftime('%H:%M:%S') if loaded_at else '—'
+        zone = loaded_at.strftime(' %Z') if loaded_at else ''
+        extra = ' · Some records were skipped' if skipped else ''
+        if refresh_error:
+            status = [' Could not read some records · retrying automatically', ' Could not read records · retrying']
+        else:
+            status = [' Local times · Auto-refresh · updated ' + clock + zone + extra,
+                      ' Auto-refresh · updated ' + clock + zone + extra,
+                      ' Auto-refresh · ' + clock + extra] + [' Some records were skipped'] * bool(skipped)
+        put(2, first_fit(status, width - 1), curses.A_DIM)
         if row_height == 1:
             put(4, '  ' + ' │ '.join(pad_screen(value, size) for value, size in
                                      zip(('DATE', 'START', 'END', 'DURATION', 'SERVICE'),
@@ -1311,7 +1385,7 @@ def browse_person(win, args, person):
         tiny = height < 12 or width < 26
         if tiny:
             win.erase()
-            put(0, 'q Back · Enlarge terminal')
+            put(0, first_fit(['q Back · Enlarge terminal', 'q Back · Too small', 'q Back'], width - 1))
         win.refresh()
         key = read_key(win)
         if key is None or key == curses.KEY_RESIZE:
@@ -1385,7 +1459,8 @@ def pick_person_link(win, source, people):
             win.erase()
             if width > 1:
                 try:
-                    win.addstr(0, 0, fit_screen('Esc Back · Enlarge terminal', width - 1), 0)
+                    win.addstr(0, 0, fit_screen(first_fit(['Esc Back · Enlarge terminal', 'Esc Back · Too small',
+                                                           'Esc Back'], width - 1), width - 1), 0)
                 except curses.error:
                     pass
         win.refresh()
@@ -1424,6 +1499,7 @@ def pick_person_link(win, source, people):
 
 
 IDLE_NOTE = 'Reported status, not live presence · F1 explains the labels'
+IDLE_NOTE_SHORT = 'Reported, not live · F1 Help'
 NOTE_MIN_SECONDS = 3.0   # an action note survives refreshes and keys this long
 NOTE_MAX_SECONDS = 8.0   # and then clears by itself
 
@@ -1508,9 +1584,14 @@ def browse_current(win, args):
         selected = rows[selection]['key'] if rows else None
         height, width = win.getmaxyx()
         now = int(time.time() * 1000)
-        lines = current_lines(rows, max(1, width - 1), now)
-        row_height = 3 if width < 45 else 1
-        page = max(row_height, (height - 10) // row_height * row_height)
+        layout = list_layout(rows, max(1, width - 1), now)
+        lines = current_lines(rows, max(1, width - 1), now, layout)
+        row_height = 1 if layout[0] == 'table' else 3
+        panel = panel_lines(rows[selection], now, width - 1) if rows else []
+        # Rows 0-3 header; then the list, a blank line and the panel; the
+        # note and a 2-line footer band stay anchored at the bottom.
+        room = height - 4 - (1 + len(panel)) * bool(panel) - 3
+        page = max(row_height, room // row_height * row_height)
         selected_line = next((i for i, line in enumerate(lines) if line[1] == selected), 0)
         if selected_line < top:
             top = max(0, selected_line - 1)
@@ -1529,14 +1610,27 @@ def browse_current(win, args):
                     pass  # A terminal resize can race drawing.
 
         put(0, ' NCHAT  /  Latest reported status', curses.A_BOLD)
-        put(1, ' Auto-refresh · updated ' + (loaded_at.strftime('%H:%M:%S %Z') if loaded_at else '—')
-            + ' · ' + people_count(len(rows)) + ' · >5 min old = stale')
-        label = 'SEARCH name/number  ' + query + '_' if searching else (
-            ('ALL PEOPLE' if service == 'All' else 'WITH ' + service.upper()) + ' · ' +
-            ('Find ' + query if query else '/ or Ctrl+F to search names/numbers'))
+        clock = loaded_at.strftime('%H:%M:%S') if loaded_at else '—'
+        zone = loaded_at.strftime(' %Z') if loaded_at else ''
+        count = people_count(len(rows))
+        put(1, first_fit([' Auto-refresh · updated %s%s · %s · >5 min old = stale' % (clock, zone, count),
+                          ' Auto-refresh · updated %s%s · %s' % (clock, zone, count),
+                          ' Auto-refresh · %s · %s' % (clock, count),
+                          ' Auto-refresh · ' + count], width - 1))
+        scope = 'ALL PEOPLE' if service == 'All' else 'WITH ' + service.upper()
+        if searching:
+            label = 'SEARCH name/number  ' + query + '_'
+            if text_cells(' ' + label) > width - 1:
+                label = 'SEARCH ' + query + '_'
+        elif query:
+            label = scope + ' · Find ' + query
+        else:
+            label = first_fit([scope + ' · / or Ctrl+F to search names/numbers', scope + ' · / to search', scope],
+                              width - 2)
         put(2, ' ' + label, curses.A_REVERSE)
-        put(3, current_heading(width - 1), curses.A_BOLD)
-        for i, (text, key, _) in enumerate(lines[top:top + page]):
+        put(3, current_heading(width - 1, layout), curses.A_BOLD)
+        shown = lines[top:top + page]
+        for i, (text, key, _) in enumerate(shown):
             attribute = 0
             if key is not None and key == selected:
                 attribute |= curses.A_REVERSE
@@ -1545,30 +1639,25 @@ def browse_current(win, args):
             put(4 + i, text, attribute)
         if not rows:
             put(5, ' No contacts match. Esc clears search; Tab changes service.' if query or service != 'All' else ' No status reports available yet.')
-        if rows and height >= 12:
-            person = rows[selection]
-            match = 'Linked by you' if person['manual'] else 'Phone/account match' if len(person['members']) > 1 else 'Single service'
-            put(height - 6, ' ' + person['name'] + ' · ' + match, curses.A_BOLD)
-            for offset, platform in enumerate(('Telegram', 'WhatsApp')):
-                item = service_contact(person, platform)
-                detail = status_detail(platform, item, now, width)
-                if item:
-                    others = sum(value['service'] == platform for value in person['members']) - 1
-                    if others:
-                        detail += ' · +' + str(others) + ' accounts'
-                put(height - 5 + offset, ' ' + detail)
-        put(height - 3, ' ' + notes.current(), curses.A_DIM)
+        for offset, (text, bold) in enumerate(panel):
+            # Directly under the last row, after one blank line.
+            put(4 + len(shown) + 1 + offset, text, curses.A_BOLD if bold else 0)
+        note = notes.current()
+        if note == IDLE_NOTE and text_cells(' ' + note) > width - 1:
+            note = IDLE_NOTE_SHORT
         if searching:
             items = [('Enter Apply', 0), ('Esc Cancel', 0), ('↑↓ Move', 2), ('F1 Help', 0)]
         else:
             items = [('Enter History', 1), ('/ Find', 1), ('Tab Service', 3), ('m Link', 2), ('u Unlink', 2),
                      ('r Refresh', 5)] + [('Esc Clear', 4)] * bool(query or service != 'All') + [
                      ('PgUp/PgDn Page', 6), ('g/G Ends', 7), ('F1 Help', 0), ('q Quit', 0)]
-        put_footer(put, height, footer_lines(items, width - 1))
-        tiny = height < (13 if width < 45 else 12) or width < 26
+        footer = footer_lines(items, width - 1)
+        put(height - len(footer) - 1, ' ' + note, curses.A_DIM)   # directly above the footer
+        put_footer(put, height, footer)
+        tiny = room < row_height or width < 26
         if tiny:
             win.erase()
-            put(0, 'q Quit · Enlarge terminal')
+            put(0, first_fit(['q Quit · Enlarge terminal', 'q Quit · Too small', 'q Quit'], width - 1))
         win.refresh()
         key = read_key(win)
         if key is None or key == curses.KEY_RESIZE:
