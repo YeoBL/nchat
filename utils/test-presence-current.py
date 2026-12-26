@@ -49,7 +49,11 @@ class Window:
     def erase(self): self.lines = {}
     def addstr(self, y, x, text, attribute): self.lines[y] = (text, attribute)
     def refresh(self): self.frames.append(dict(self.lines))
-    def get_wch(self): return next(self.keys)
+    def get_wch(self):
+        key = next(self.keys)
+        if isinstance(key, Exception):
+            raise key
+        return key
 
 
 def terminal_check(args, width, interrupt=False, linking=False, history_query='jamie'):
@@ -450,7 +454,40 @@ with tempfile.TemporaryDirectory(prefix='nchat-current-ui-') as temporary:
         app.browse_current(window, args)
     check('retry' in window.frames[1][21][0], 'Refresh failure has no recovery action')
     check('Alex' in window.frames[1][18][0], 'Refresh failure destroyed the last good view')
-    # Idle ticks inspect metadata but do not reparse unchanged history.
+    # A dead terminal fails input instantly; a timeout takes the full second.
+    for screen in ('list', 'history', 'picker'):
+        window = Window([curses.error('hung up')] * 40, 80)
+        try:
+            with patch.object(curses, 'curs_set'):
+                if screen == 'list':
+                    app.browse_current(window, args)
+                elif screen == 'history':
+                    app.browse_person(window, args, alex_person)
+                else:
+                    app.pick_person_link(window, alex_person, people)
+            check(False, 'Instant input failures did not end the %s screen' % screen)
+        except app.TerminalLost:
+            pass
+        check(len(window.frames) < 40, 'The %s screen redrew after its terminal was lost' % screen)
+    window = Window([curses.error('timeout')] * 40 + ['q'], 80)
+    with patch.object(curses, 'curs_set'), patch.object(app.time, 'monotonic', side_effect=iter(range(0, 100000, 1))):
+        app.browse_current(window, args)  # Slow timeouts are normal idle ticks.
+    # While the terminal is too small, only resize, Back and quit work.
+    window = Window(['\n', 'j', '/', 'x', curses.KEY_RESIZE, 'q'], 80, 8)
+    with patch.object(curses, 'curs_set'), patch.object(app, 'browse_person') as history:
+        app.browse_current(window, args)
+    check(not history.called, 'Enter opened history behind the Enlarge terminal screen')
+    check(all('Enlarge terminal' in frame[0][0] and len(frame) == 1 for frame in window.frames),
+          'Keys changed the screen while it was too small')
+    window = Window(['j', 'G', 'r', 'R', '\n', 'q'], 80, 8)
+    with patch.object(app, 'person_intervals', return_value=[]) as reload:
+        app.browse_person(window, args, alex_person)
+    check(reload.call_count == 1, 'Refresh worked behind the Enlarge terminal screen')
+    check(all(frame[0][0].startswith('q Back') and len(frame) == 1 for frame in window.frames),
+          'History keys changed the screen while it was too small')
+    window = Window(['a', '\n', 'x', '\x1b'], 80, 6)
+    check(app.pick_person_link(window, alex_person, people) is None, 'Enter linked behind the Enlarge terminal screen')
+    check(all('Enlarge terminal' in frame[0][0] for frame in window.frames), 'Small picker is not explained')
     window = Window([curses.KEY_RESIZE, curses.KEY_RESIZE, 'q'], 120)
     with patch.object(app, 'current_people', return_value=people) as reloads, \
          patch.object(app, 'presence_revision', return_value=('unchanged',)), \
@@ -688,7 +725,49 @@ with tempfile.TemporaryDirectory(prefix='nchat-current-ui-') as temporary:
             check(expected in window.frames[1][18][0], 'Paging uses physical lines instead of people')
     terminal_check(args, 80, linking=True)
 
+def hang_up_check(guard_only=False):
+    """Closing the terminal ends the viewer even when SIGHUP is ignored."""
+    with tempfile.TemporaryDirectory(prefix='nchat-hangup-') as temporary:
+        directory = Path(temporary) / 'presence'
+        directory.mkdir()
+        path = directory / ('history.' + 'Telegram_hup'.encode().hex() + '.jsonl')
+        path.write_text(json.dumps(dict(ts=int(time.time() * 1000), u='100', on=1, seen=-1)) + '\n')
+        command = [sys.executable, str(SCRIPT), '--no-names', '--dir', str(directory)]
+        if guard_only:  # Disable the SIGHUP handler to exercise the input guard alone.
+            command = [sys.executable, '-c',
+                       'import runpy,sys,signal; signal.signal = lambda *a: None; '
+                       'sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name="__main__")'] + command[1:]
+        child, master = pty.fork()
+        if child == 0:
+            os.environ['TERM'] = 'xterm-256color'
+            signal.signal(signal.SIGHUP, signal.SIG_IGN)  # As a detached Screen session can.
+            fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack('HHHH', 24, 100, 0, 0))
+            os.execv(sys.executable, command)
+        output = bytearray()
+        deadline = time.monotonic() + 4
+        while b'Latest' not in output and time.monotonic() < deadline:
+            if select.select([master], [], [], .05)[0]:
+                output.extend(os.read(master, 65536))
+        check(b'Latest' in output, 'Hang-up fixture did not open the viewer')
+        os.close(master)
+        started = time.monotonic()
+        status = None
+        while time.monotonic() - started < 4:
+            pid, status = os.waitpid(child, os.WNOHANG)
+            if pid:
+                break
+            time.sleep(.05)
+        else:
+            os.kill(child, signal.SIGKILL)
+            os.waitpid(child, 0)
+            check(False, 'Viewer kept running after its terminal hung up' + (' (input guard)' if guard_only else ''))
+        check(os.waitstatus_to_exitcode(status) == 0, 'Viewer did not exit cleanly after hang-up: %r' % status)
+        return time.monotonic() - started
+
+
 terminal_live_check()
+hang_up_times = [hang_up_check(), hang_up_check(guard_only=True)]
 print('PASS: status and open history reload new records while idle in a real terminal')
 print('PASS: paired service columns, phone matching, manual link/cancel/unlink, private atomic/concurrent preferences, freshness, names, navigation, resize and legacy current-view checks; synthetic data only')
+print('PASS: viewer exits after terminal hang-up with SIGHUP ignored (handler %.2fs, input guard %.2fs)' % tuple(hang_up_times))
 print('Synthetic 10,000-record refresh: %.3fs; source files unchanged' % elapsed)

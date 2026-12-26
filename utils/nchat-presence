@@ -31,6 +31,7 @@ import heapq
 import io
 import json
 import os
+import signal
 import sqlite3
 import sys
 import tempfile
@@ -780,6 +781,41 @@ def fit_screen(text, width):
     return ''.join(result) + '…'
 
 
+class TerminalLost(Exception):
+    """The controlling terminal hung up or stopped delivering input."""
+
+
+# get_wch reports a timeout and a dead terminal with the same curses.error.
+# A timeout takes the full input timeout (about 1 s); a hung-up terminal
+# fails at once, so a run of instant failures means nobody can type again.
+_INSTANT_FAILURE = 0.2
+_FAILURE_LIMIT = 20
+_input_failures = [0]
+
+
+def read_key(win):
+    """Return the next key, or None on an input timeout. Raise TerminalLost
+    instead of spinning when input keeps failing instantly."""
+    import curses
+    started = time.monotonic()
+    try:
+        key = win.get_wch()
+    except curses.error:
+        if time.monotonic() - started < _INSTANT_FAILURE:
+            _input_failures[0] += 1
+            if _input_failures[0] >= _FAILURE_LIMIT:
+                raise TerminalLost()
+        else:
+            _input_failures[0] = 0
+        return None
+    _input_failures[0] = 0
+    return key
+
+
+def _hang_up(signum, frame):
+    raise TerminalLost()
+
+
 def search_text(value):
     return ' '.join(unicodedata.normalize('NFKC', value).casefold().split())
 
@@ -1073,18 +1109,18 @@ def browse_person(win, args, person):
         put(height - 2, ' ↑↓/j k Scroll  PgUp/PgDn Page  g/G Ends  r Refresh' if width >= 54
             else ' ↑↓ Scroll · r Refresh')
         put(height - 1, ' q/Esc Back to contacts')
-        if height < 12 or width < 26:
+        tiny = height < 12 or width < 26
+        if tiny:
             win.erase()
             put(0, 'q Back · Enlarge terminal')
         win.refresh()
-        try:
-            key = win.get_wch()
-        except curses.error:
-            continue
-        if key == curses.KEY_RESIZE:
+        key = read_key(win)
+        if key is None or key == curses.KEY_RESIZE:
             continue
         if key in ('q', 'Q', '\x1b', '\x03'):
             return
+        if tiny:
+            continue  # Only resize and Back work until the view fits.
         if key in ('r', 'R'):
             refresh_requested = True
         elif key in (curses.KEY_DOWN, 'j'):
@@ -1141,15 +1177,22 @@ def pick_person_link(win, source, people):
                     win.addstr(y, 0, fit_screen(text, width - 1), attribute)
                 except curses.error:
                     pass
+        tiny = height < 8 or width < 26
+        if tiny:
+            win.erase()
+            if width > 1:
+                try:
+                    win.addstr(0, 0, fit_screen('Esc Back · Enlarge terminal', width - 1), 0)
+                except curses.error:
+                    pass
         win.refresh()
-        try:
-            key = win.get_wch()
-        except curses.error:
-            continue
-        if key == curses.KEY_RESIZE:
+        key = read_key(win)
+        if key is None or key == curses.KEY_RESIZE:
             continue
         if key in ('\x1b', '\x03'):
             return None
+        if tiny:
+            continue  # Only resize and Back work until the picker fits.
         elif key in ('\n', '\r', curses.KEY_ENTER) and rows:
             return rows[selected]
         elif key == curses.KEY_DOWN:
@@ -1279,16 +1322,18 @@ def browse_current(win, args):
         else:
             put(height - 2, ' / Ctrl+F Find name/number  Tab Filter  Enter History')
             put(height - 1, ' q Quit  Esc Clear  r Refresh  m Link  u Unlink  PgUp/PgDn Page  g/G Ends')
-        if height < (13 if width < 45 else 12) or width < 26:
+        tiny = height < (13 if width < 45 else 12) or width < 26
+        if tiny:
             win.erase()
             put(0, 'q Quit · Enlarge terminal')
         win.refresh()
-        try:
-            key = win.get_wch()
-        except curses.error:
+        key = read_key(win)
+        if key is None or key == curses.KEY_RESIZE:
             continue
-        if key == curses.KEY_RESIZE:
-            continue
+        if tiny:
+            if key in ('q', 'Q', '\x03'):
+                return
+            continue  # Only resize and quit work until the list fits.
         if searching:
             if key in (curses.KEY_DOWN, curses.KEY_UP, curses.KEY_NPAGE, curses.KEY_PPAGE):
                 searching = False
@@ -1370,12 +1415,30 @@ def cmd_current(args):
         print_current(args)
     else:
         import curses
+        # Exit even when SIGHUP was ignored by whatever launched the viewer.
+        signal.signal(signal.SIGHUP, _hang_up)
         try:
             curses.wrapper(browse_current, args)
         except KeyboardInterrupt:
             return
-        except curses.error:
+        except TerminalLost:
+            terminal_gone()
+        except curses.error as error:
+            if isinstance(error.__context__, TerminalLost):
+                terminal_gone()  # Restoring a vanished terminal can fail too.
+                return
             sys.exit('This terminal could not open the status screen. Use nchat-presence current --plain.')
+
+
+def terminal_gone():
+    """Leave quietly: the terminal can no longer show messages."""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.flush()
+        except (OSError, ValueError):
+            pass
+    devnull = open(os.devnull, 'w')
+    sys.stdout = sys.stderr = devnull
 
 
 def cmd_show(args):
