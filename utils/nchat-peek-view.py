@@ -12,6 +12,7 @@ import re
 from pathlib import Path
 import secrets
 import shutil
+import signal
 import sqlite3
 import stat
 import struct
@@ -463,7 +464,8 @@ def render_images(placements):
     args = [THUMBNAILS]
     for path, x, y, w, h in placements:
         args.extend((path, str(x), str(y), str(w), str(h)))
-    subprocess.run(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30, check=True)
+    subprocess.run(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                   timeout=30 if placements else 2, check=True)
 
 
 def cell_ratio():
@@ -578,6 +580,15 @@ def set_escdelay():
 
 
 MIN_COLUMNS, MIN_ROWS = 40, 10
+INPUT_TIMEOUT_MS = 50
+
+
+class TerminalLost(Exception):
+    """The controlling terminal hung up or stopped delivering input."""
+
+
+def hang_up(signum, frame):
+    raise TerminalLost()
 
 
 def footer_keys(back='Back', searching=False):
@@ -652,7 +663,7 @@ def viewer(win, title, messages, sizes, back='Back'):
     curses.init_pair(1, curses.COLOR_WHITE, curses.COLOR_BLACK)
     win.bkgd(' ', curses.color_pair(1))
     win.keypad(True)
-    win.timeout(50)
+    win.timeout(INPUT_TIMEOUT_MS)
     rows, cols = win.getmaxyx()
     lines, images = layout(messages, sizes, cols, rows, cell_ratio())
     top = max(0, len(lines) - max(1, rows-2))
@@ -663,6 +674,7 @@ def viewer(win, title, messages, sizes, back='Back'):
     due = 0
     downloads = {}
     last_download_poll = 0
+    input_failures = 0
     while True:
         rows, cols = win.getmaxyx()
         page = max(1, rows-2)
@@ -750,10 +762,20 @@ def viewer(win, title, messages, sizes, back='Back'):
         if not shown and pending and time.monotonic() >= due:
             render_images(pending)
             shown = True
+        started = time.monotonic()
         try:
             key = win.get_wch()
         except curses.error:
+            # Curses reports a timeout and a dead terminal with the same
+            # error. A sustained run of immediate failures means EOF.
+            if time.monotonic() - started < INPUT_TIMEOUT_MS / 2000:
+                input_failures += 1
+                if input_failures >= 20:
+                    raise TerminalLost()
+            else:
+                input_failures = 0
             continue
+        input_failures = 0
         dirty = True
         if key == curses.KEY_RESIZE:
             at_end = top+page >= len(lines)
@@ -1100,7 +1122,21 @@ def show(title, messages, back='Back'):
         print('Loading cached images…', flush=True)
     sizes = dimensions(paths)
     try:
-        curses.wrapper(viewer, title, messages, sizes, back)
+        win = curses.initscr()
+        try:
+            curses.noecho()
+            curses.cbreak()
+            viewer(win, title, messages, sizes, back)
+        finally:
+            # Restoring a hung-up terminal can fail too. Try every step.
+            with contextlib.suppress(curses.error):
+                win.keypad(False)
+            with contextlib.suppress(curses.error):
+                curses.echo()
+            with contextlib.suppress(curses.error):
+                curses.nocbreak()
+            with contextlib.suppress(curses.error):
+                curses.endwin()
     finally:
         clear_images()
 
@@ -1316,6 +1352,68 @@ def search_self_test():
     assert match_note(2, 12) == 'Match 3/12' and match_note(0, 12, True) == 'Match 1/12 · wrapped'
 
 
+def hang_up_self_test(root):
+    import pty
+    import select
+
+    transcript = root / 'hangup-transcript'
+    transcript.write_text('Synthetic title\nInstructions\n\n' + json.dumps({'text': 'Hang-up fixture ready'}) + '\n')
+    for guard_only in (False, True):
+        command = [sys.executable, str(Path(__file__).resolve()), '--config-dir', str(root), str(transcript)]
+        if guard_only:
+            # Keep SIGHUP ignored to exercise the input guard independently.
+            command[1:1] = ['-c', 'import runpy, signal, sys; signal.signal = lambda *args: None; '
+                                  'sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name="__main__")']
+        child, master = pty.fork()
+        if child == 0:
+            try:
+                os.environ.pop('STY', None)
+                os.environ.update(TERM='xterm-256color', NCHAT_THUMBNAILS='/usr/bin/true', XDG_CACHE_HOME=str(root))
+                signal.signal(signal.SIGHUP, signal.SIG_IGN)
+                fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack('HHHH', 24, 80, 0, 0))
+                os.execv(sys.executable, command)
+            finally:
+                os._exit(127)
+        reaped = False
+        try:
+            output = bytearray()
+            deadline = time.monotonic() + 4
+            while b'Hang-up fixture ready' not in output and time.monotonic() < deadline:
+                if select.select([master], [], [], .05)[0]:
+                    chunk = os.read(master, 65536)
+                    if not chunk:
+                        break
+                    output.extend(chunk)
+            assert b'Hang-up fixture ready' in output, bytes(output)
+            if guard_only:
+                os.close(master)
+                master = None
+            else:
+                # A live PTY isolates the handler from input failures.
+                os.kill(child, signal.SIGHUP)
+            deadline = time.monotonic() + 4
+            while time.monotonic() < deadline:
+                pid, status = os.waitpid(child, os.WNOHANG)
+                if pid:
+                    reaped = True
+                    assert os.waitstatus_to_exitcode(status) == 0, status
+                    break
+                if master is None:
+                    time.sleep(.05)
+                elif select.select([master], [], [], .05)[0]:
+                    # The live terminal must consume curses' restoration output.
+                    with contextlib.suppress(OSError):
+                        os.read(master, 65536)
+            assert reaped, 'Peek kept running after ' + ('PTY hang-up' if guard_only else 'SIGHUP')
+        finally:
+            if master is not None:
+                os.close(master)
+            if not reaped:
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(child, signal.SIGKILL)
+                os.waitpid(child, 0)
+
+
 def self_test():
     assert config_root('/tmp/nchat-example') == Path('/tmp/nchat-example').resolve()
     assert config_root(environ={'HOME':'/tmp/nchat-peek-nonexistent-home',
@@ -1326,6 +1424,7 @@ def self_test():
     assert image_box((100,100),80,24) == (22,11)
     with tempfile.TemporaryDirectory(prefix='nchat-peek-test-') as directory:
         root = Path(directory).resolve()
+        hang_up_self_test(root)
         fake_home = root / 'home'
         fake_home.mkdir()
         env = {'HOME':str(fake_home),'XDG_CONFIG_HOME':str(root / 'xdg')}
@@ -1482,6 +1581,7 @@ def main():
     if args.self_test:
         self_test()
         return
+    signal.signal(signal.SIGHUP, hang_up)
     root = config_root(args.config_dir)
     DOWNLOAD_QUEUE = root / 'peek-downloads'
     if args.pick:
@@ -1500,7 +1600,7 @@ def main():
 if __name__ == '__main__':
     try:
         main()
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, TerminalLost):
         pass
     except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError) as error:
         print('nchat-peek: '+str(error),file=sys.stderr)
