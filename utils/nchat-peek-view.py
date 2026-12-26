@@ -59,19 +59,40 @@ def cell_width(c):
     return max(0, libc.wcwidth(c))
 
 
+def wrap_spans(text, width):
+    """Split one paragraph into (start, end) spans of at most `width` cells.
+    Lines break after a word; only a word wider than the line (a long URL,
+    say) is cut. Spaces at a break are dropped from both rows."""
+    width = max(1, width)
+    spans, i, n = [], 0, len(text)
+    while True:
+        size, j, cut = 0, i, None
+        while j < n:
+            w = cell_width(text[j])
+            if size + w > width and j > i:
+                break
+            if text[j] == ' ' and j > i and text[j-1] != ' ':
+                cut = j
+            size += w
+            j += 1
+        if j >= n:
+            spans.append((i, n))
+            return spans
+        if text[j] == ' ':
+            cut = j
+        if cut is None or not text[i:cut].strip():
+            cut = j
+        spans.append((i, cut))
+        i = cut
+        while i < n and text[i] == ' ':
+            i += 1
+        if i >= n:
+            return spans
+
+
 def wrap(text, width):
-    lines = []
-    for paragraph in clean(text).split('\n'):
-        line, size = '', 0
-        for c in paragraph:
-            n = cell_width(c)
-            if size + n > width and line:
-                lines.append(line)
-                line, size = '', 0
-            line += c
-            size += n
-        lines.append(line)
-    return lines
+    return [paragraph[a:b].rstrip(' ') for paragraph in clean(text).split('\n')
+            for a, b in wrap_spans(paragraph, width)]
 
 
 def is_view_once(info, text=''):
@@ -89,8 +110,19 @@ def message_is_view_once(message):
 
 
 def view_once_label(message):
+    text = message.get('text', '')
     return ('View-once photo' if is_image_reference(message.get('fileInfo', '')) or
-            '[View-once photo]' in message.get('text', '') else 'View-once attachment')
+            '[View-once photo]' in text or re.search(r'\[View once\]\s*\[Photo\]', text)
+            else 'View-once attachment')
+
+
+VIEW_ONCE_TAG = re.compile(r'^(\s*)\[View[ -]once[^\]\n]*\](?:\s*\[(?:Photo|Video|Voice note|Audio|Sticker|GIF|File|Document)\])?\s*')
+
+
+def strip_view_once(text):
+    """Drop the protocol's '[View once] [Photo]' tag; the viewer prints its own label."""
+    lines = [VIEW_ONCE_TAG.sub(r'\1', line, count=1) for line in text.split('\n')]
+    return '\n'.join(line for line in lines if line.strip()).strip('\n')
 
 
 def inline_image_path(message):
@@ -217,38 +249,164 @@ def image_box(size, columns, rows, cell_ratio=0.5):
     w, h = size
     cols = min(64, max(1, columns - 4))
     height = max(1, round(cols * cell_ratio * h / w))
-    limit = max(1, min(32, rows - 5))
+    # Half the transcript area at most, so text stays readable around it.
+    limit = max(1, min(32, (rows - 2) // 2))
     if height > limit:
         height = limit
         cols = max(1, round(height / cell_ratio * w / h))
     return cols, height
 
 
+class Row:
+    """One transcript row. Rows wrapped from a searchable message field name it
+    in `src` ('header', 'quote' or 'body'); `off` is where the row's text starts
+    in that field, after a `pfx`-character display prefix such as '  > '."""
+    __slots__ = ('text', 'kind', 'msg', 'src', 'off', 'pfx', 'styles')
+
+    def __init__(self, text, kind, msg=None, src=None, off=0, pfx=0, styles=()):
+        self.text, self.kind, self.msg, self.src = text, kind, msg, src
+        self.off, self.pfx, self.styles = off, pfx, list(styles)
+
+    def __repr__(self):
+        return 'Row(%r, %r)' % (self.text, self.kind)
+
+
+def add_text(rows, text, width, msg, src, kind, prefix='', styles=()):
+    """Wrap `text` at words and append its rows. `styles` are (start, end, kind)
+    ranges in `text`; each row keeps the part that lands on it."""
+    pos, room = 0, max(1, width - text_width(prefix))
+    for paragraph in text.split('\n'):
+        for start, end in wrap_spans(paragraph, room):
+            shown = paragraph[start:end].rstrip(' ')
+            a, b = pos + start, pos + start + len(shown)
+            row_styles = [(len(prefix) + max(s, a) - a, len(prefix) + min(e, b) - a, k)
+                          for s, e, k in styles if max(s, a) < min(e, b)]
+            rows.append(Row(prefix + shown, kind, msg, src, a, len(prefix), row_styles))
+        pos += len(paragraph) + 1
+
+
+def date_label(milliseconds):
+    when = datetime.fromtimestamp(int(milliseconds)/1000)
+    return '── %s %d %s ──' % (when.strftime('%a'), when.day, when.strftime('%b %Y'))
+
+
+def header_text(message):
+    """'HH:MM  Sender (edited)' with the time dim and the sender bold."""
+    stamp = local_time(message.get('timeSent'), '%H:%M')
+    sender = clean(message.get('sender') or 'Unknown').replace('\n', ' ')
+    text = stamp + '  ' + sender
+    styles = [(0, len(stamp), 'dim'), (len(stamp) + 2, len(text), 'bold')]
+    if message.get('edited'):
+        styles.append((len(text), len(text) + 9, 'dim'))
+        text += ' (edited)'
+    return text, styles
+
+
+IMAGE_PLACEHOLDER = '[image — scroll to bring it fully into view]'
+
+
 def layout(messages, sizes, columns, rows, ratio):
-    lines, placements = [], []
-    for message in messages:
-        message['_start'] = len(lines)
-        lines.extend(wrap(message['text'].rstrip(), max(1, columns - 2)))
-        path = inline_image_path(message)
+    """Transcript rows plus image placements (first row, path, columns, rows)."""
+    if not messages:
+        return [Row('No cached messages in this chat', 'note')], []
+    out, placements = [], []
+    width = max(1, columns - 2)
+    last_day = None
+    for i, message in enumerate(messages):
+        message['_start'] = len(out)
+        sources = message['_src'] = {}
+        if 'sender' in message:
+            day = local_time(message.get('timeSent'), '%Y-%m-%d')
+            if day != last_day and day != 'Unknown time':
+                out.append(Row(date_label(message['timeSent']), 'date', i))
+                last_day = day
+            message['_header'] = len(out)
+            header, styles = header_text(message)
+            sources['header'] = header
+            add_text(out, header, width, i, 'header', 'header', styles=styles)
+            if message.get('quote'):
+                sources['quote'] = clean(message['quote']).rstrip()
+                add_text(out, sources['quote'], width, i, 'quote', 'dim', prefix='  > ')
+        else:
+            message['_header'] = len(out)  # legacy transcript: the header is in the text
         hidden = message_is_view_once(message)
+        body = clean(message.get('text', '')).rstrip()
         if hidden:
-            lines.extend([view_once_label(message), 'Hidden · Ctrl+V in nchat to view'])
+            body = strip_view_once(body)
+        if body:
+            sources['body'] = body
+            add_text(out, body, width, i, 'body', 'normal')
+        path = inline_image_path(message)
+        if hidden:
+            out.append(Row(view_once_label(message), 'note', i))
+            out.append(Row('Hidden · Ctrl+V in nchat to view', 'note', i))
         elif path in sizes:
             cols, height = image_box(sizes[path], columns, rows, ratio)
-            placements.append((len(lines), path, cols, height))
-            lines.extend(['[image — scroll to bring it fully into view]'] + [''] * (height-1))
+            placements.append((len(out), path, cols, height))
+            out.extend(Row('', 'image', i) for _ in range(height))
         elif message.get('fileInfo'):
             if cached_file(message['fileInfo']):
-                lines.append('[downloaded attachment; this format cannot be previewed inline]')
+                note = '[downloaded attachment; this format cannot be previewed inline]'
             elif is_image_reference(message['fileInfo']):
-                lines.append('[image not cached — press d to download without opening the chat]')
+                note = '[image not cached — press d to download without opening the chat]'
             else:
-                lines.append('[attachment not cached; inline preview supports images]')
+                note = '[attachment not cached; inline preview supports images]'
+            add_text(out, note, width, i, None, 'note')
         if not hidden and message.get('_download_state'):
-            lines.extend(wrap(message['_download_state'], max(1,columns-2)))
-        lines.append('')
-        message['_end'] = len(lines)
-    return lines, placements
+            add_text(out, clean(message['_download_state']), width, i, None, 'state')
+        out.append(Row('', 'blank', i))
+        message['_end'] = len(out)
+    return out, placements
+
+
+def screen_rows(lines, placements, top, page):
+    """(row index, text) for each transcript row on screen, and the images
+    that fit completely. An image area is blank while its image is drawn;
+    only a partly visible one shows the placeholder, on its first visible row."""
+    view = [(r, lines[r].text) for r in range(top, min(len(lines), top + page))]
+    shown = []
+    for start, path, w, h in placements:
+        if start + h <= top or start >= top + page:
+            continue
+        if top <= start and start + h <= top + page:
+            shown.append((path, 0, start - top + 1, w, h))
+        else:
+            first = max(start, top)
+            view[first - top] = (first, IMAGE_PLACEHOLDER)
+    return view, shown
+
+
+def row_runs(row, text, marks=(), current=None):
+    """Split a row into (text, flags) runs. Flags: bold, dim, match, current."""
+    if text != row.text:
+        return [(text, frozenset({'dim'}))] if text else []
+    base = {'date': 'dim', 'quote': 'dim', 'note': 'dim'}.get(row.kind)
+    flags = [{base} if base else set() for _ in text]
+    for s, e, kind in row.styles:
+        for j in range(s, min(e, len(text))):
+            flags[j] = {kind}
+    for s, e, index in marks:
+        for j in range(s, min(e, len(text))):
+            flags[j] = (flags[j] - {'dim'}) | {'match'} | ({'current'} if index == current else set())
+    runs = []
+    for c, f in zip(text, flags):
+        f = frozenset(f)
+        if runs and runs[-1][1] == f:
+            runs[-1][0] += c
+        else:
+            runs.append([c, f])
+    return [(t, f) for t, f in runs]
+
+
+def position_text(lines, top, page, total):
+    """('Messages 25–31 of 31', '25–31/31') for the messages on screen."""
+    seen = [r.msg for r in lines[top:top+page] if r.msg is not None and r.kind not in ('blank', 'date')]
+    if not seen:
+        return ('', '')
+    a, b = min(seen) + 1, max(seen) + 1
+    if a == b:
+        return ('Message %d of %d' % (a, total), '%d/%d' % (a, total))
+    return ('Messages %d–%d of %d' % (a, b, total), '%d–%d/%d' % (a, b, total))
 
 
 def render_images(placements):
@@ -291,14 +449,36 @@ READ_ONLY = 'Preview · no read receipts'
 
 
 def title_text(name, service, width, position=''):
-    """Viewer title: '<chat> · <Service> — Preview · no read receipts'."""
+    """Viewer title: '<chat> · <Service> — Preview · no read receipts', with
+    the position (long, short) right-aligned when it fits."""
     width = max(1, width - 1)
     base = name + (' · ' + service if service else '')
-    for tail, pos in ((' — ' + READ_ONLY, position), (' — ' + READ_ONLY, ''), (' — Preview', '')):
+    long, short = (position, position) if isinstance(position, str) else position
+    full, brief = ' — ' + READ_ONLY, ' — Preview'
+    for tail, pos in ((full, long), (full, short), (full, ''), (brief, short), (brief, '')):
         left = base + tail
         if text_width(left) + (2 + text_width(pos) if pos else 0) <= width:
             return left + (' ' * (width - text_width(left) - text_width(pos)) + pos if pos else '')
     return clip(base, width - len(' — Preview'), '…') + ' — Preview'
+
+
+FLAG_ATTRS = {'bold': 'A_BOLD', 'dim': 'A_DIM', 'match': 'A_REVERSE', 'current': 'A_UNDERLINE'}
+
+
+def draw_row(win, y, runs):
+    width, x = win.getmaxyx()[1] - 1, 0
+    for text, flags in runs:
+        text = clip(text, width - x)
+        if not text:
+            break
+        attr = 0
+        for flag in flags:
+            attr |= getattr(curses, FLAG_ATTRS[flag])
+        if 'current' in flags:
+            attr |= curses.A_BOLD
+        with contextlib.suppress(curses.error):
+            win.addstr(y, x, text, attr)
+        x += text_width(text)
 
 
 def put(win, y, text, attr=0):
@@ -405,6 +585,7 @@ def viewer(win, title, messages, sizes, back='Back'):
     lines, images = layout(messages, sizes, cols, rows, cell_ratio())
     top = max(0, len(lines) - max(1, rows-2))
     mode = 'read'  # or 'help' or 'find'
+    marks, current = {}, None
     query, entered, note = '', '', ''
     dirty, shown, pending = True, False, []
     due = 0
@@ -462,14 +643,12 @@ def viewer(win, title, messages, sizes, back='Back'):
                     put(win, y, line, curses.A_BOLD if line.startswith('nchat-peek keys') else 0)
                 put(win, rows-1, 'Esc/q/F1/? Close help', curses.A_REVERSE)
             else:
-                put(win, 0, title_text(*title, cols), curses.A_REVERSE)
-                for y, line in enumerate(lines[top:top+page], 1):
+                put(win, 0, title_text(*title, cols, position_text(lines, top, page, len(messages))),
+                    curses.A_REVERSE)
+                view, pending = screen_rows(lines, images, top, page)
+                for y, (r, text) in enumerate(view, 1):
                     if y < rows-1:
-                        put(win, y, line)
-                for start, path, w, h in images:
-                    if top <= start and start+h <= top+page:
-                        pending.append((path, 0, start-top+1, w, h))
-                        put(win, start-top+1, ' ' * min(cols-1, w))
+                        draw_row(win, y, row_runs(lines[r], text, marks.get(r, ()), current))
                 if mode == 'find':
                     prompt = 'Find: '
                     hint = '  Enter Find · Esc Cancel'
@@ -584,7 +763,7 @@ def viewer(win, title, messages, sizes, back='Back'):
         elif action == 'find':
             mode, entered = 'find', query
         if key in ('n', 'N') and query:
-            matches = [i for i, line in enumerate(lines) if query.casefold() in line.casefold()]
+            matches = [i for i, line in enumerate(lines) if query.casefold() in line.text.casefold()]
             candidates = [i for i in matches if (i > top if key == 'n' else i < top)]
             if matches:
                 top = (candidates[0] if candidates else matches[0]) if key == 'n' else (candidates[-1] if candidates else matches[-1])
@@ -720,17 +899,12 @@ def read_messages(chat, root):
             WHERE m.chatId=? ORDER BY CAST(m.timeSent AS INTEGER),m.id
         """,(chat['chatId'],))
         for row in rows:
-            sender = 'You' if row['isOutgoing'] else row['sender']
-            text = '['+local_time(row['timeSent'],'%Y-%m-%d %H:%M:%S')+'] '+sender
-            if row['isEdited']:
-                text += ' (edited)'
-            text += '\n'
-            if row['quotedText']:
-                text += '  > '+row['quotedText'].replace('\n','\n  > ')+'\n'
-            text += row['text'] or ('[attachment]' if row['fileInfo'] else '[empty message]')
+            body = row['text'] or ('' if row['fileInfo'] else '[empty message]')
             if row['isDeleted']:
-                text += ' [deleted]'
-            messages.append(dict(text=text+'\n',fileInfo=row['fileInfo'],
+                body = (body + ' [deleted]').lstrip()
+            messages.append(dict(sender='You' if row['isOutgoing'] else row['sender'],
+                                 timeSent=row['timeSent'],edited=bool(row['isEdited']),
+                                 quote=row['quotedText'],text=body,fileInfo=row['fileInfo'],
                                  database=chat['database'],profileId=chat['profileId'],
                                  chatId=chat['chatId'],msgId=row['id']))
     return messages
@@ -947,6 +1121,64 @@ def footer_self_test():
     assert 'Quit nchat-peek' in '\n'.join(help_lines(80, 'Quit')) and 'Chat list' not in '\n'.join(help_lines(80, 'Quit'))
 
 
+def reading_self_test():
+    # Word wrap: break between words, cut only words longer than the row.
+    assert wrap('hello world', 7) == ['hello', 'world']
+    assert wrap('one two three four', 9) == ['one two', 'three', 'four']
+    assert wrap('see https://example.invalid/abc', 10) == ['see', 'https://ex', 'ample.inva', 'lid/abc']
+    assert wrap('  > keep the indent', 40) == ['  > keep the indent']
+    assert wrap('', 5) == [''] and wrap('a\n\nb', 5) == ['a', '', 'b']
+    assert wrap('wide 漢字漢字', 6) == ['wide', '漢字漢', '字']
+    assert all(text_width(line) <= 13 for line in wrap('x ' * 40 + 'y' * 50, 13))
+    day1 = int(datetime(2026, 12, 26, 9, 5).timestamp() * 1000)
+    day2 = int(datetime(2026, 12, 27, 18, 30).timestamp() * 1000)
+    chat = [dict(sender='Sender One', timeSent=day1, text='First synthetic message'),
+            dict(sender='Sender Two', timeSent=day1 + 60000, edited=True, quote='First synthetic message',
+                 text='A reply long enough to wrap onto a second row here'),
+            dict(sender='You', timeSent=day2, text='Next day [deleted]')]
+    lines, placements = layout(chat, {}, 40, 24, 0.5)
+    texts = [row.text for row in lines]
+    assert texts == ['── Sat 26 Dec 2026 ──', '09:05  Sender One', 'First synthetic message', '',
+                     '09:06  Sender Two (edited)', '  > First synthetic message',
+                     'A reply long enough to wrap onto a', 'second row here', '',
+                     '── Sun 27 Dec 2026 ──', '18:30  You', 'Next day [deleted]', ''], texts
+    header = lines[4]
+    assert row_runs(header, header.text) == [('09:06', frozenset({'dim'})), ('  ', frozenset()),
+                                             ('Sender Two', frozenset({'bold'})), (' (edited)', frozenset({'dim'}))]
+    assert row_runs(lines[0], lines[0].text) == [(lines[0].text, frozenset({'dim'}))]
+    assert chat[1]['_header'] == 4 and chat[2]['_start'] == 9
+    assert position_text(lines, 0, 13, 3) == ('Messages 1–3 of 3', '1–3/3')
+    assert position_text(lines, 4, 4, 3) == ('Message 2 of 3', '2/3')
+    assert position_text(lines, 8, 3, 3) == ('Message 3 of 3', '3/3')  # blank and date rows don't count
+    assert position_text(lines, 8, 2, 3) == ('', '')
+    assert layout([], {}, 80, 24, 0.5)[0][0].text == 'No cached messages in this chat'
+    # Images: at most half the transcript area, and no placeholder text beside a drawn image.
+    assert image_box((100, 100), 100, 30) == (28, 14)
+    assert image_box((40, 160), 60, 20) == (4, 9)
+    photo = dict(sender='Sender One', timeSent=day1, text='', fileInfo='0,00,'+b'/x.png'.hex()+','+b'image/png'.hex())
+    lines, placements = [Row('above', 'body', 0)], [(1, '/x.png', 4, 3)]
+    lines += [Row('', 'image', 0) for _ in range(3)] + [Row('below', 'body', 0)]
+    view, shown = screen_rows(lines, placements, 0, 5)
+    assert [text for _, text in view] == ['above', '', '', '', 'below'] and shown == [('/x.png', 0, 2, 4, 3)]
+    view, shown = screen_rows(lines, placements, 2, 3)
+    assert [text for _, text in view] == [IMAGE_PLACEHOLDER, '', 'below'] and not shown
+    view, shown = screen_rows(lines, placements, 0, 3)
+    assert [text for _, text in view] == ['above', IMAGE_PLACEHOLDER, ''] and not shown
+    assert row_runs(lines[1], IMAGE_PLACEHOLDER) == [(IMAGE_PLACEHOLDER, frozenset({'dim'}))]
+    assert row_runs(lines[1], '') == []
+    # Placeholders wrap instead of being cut at narrow widths.
+    lines, _ = layout([photo], {}, 40, 20, 0.5)
+    assert [row.text for row in lines][2:4] == ['[image not cached — press d to', 'download without opening the chat]']
+    assert all(text_width(row.text) <= 38 for row in lines)
+    assert strip_view_once('[View once] [Photo]') == ''
+    assert strip_view_once('[View once] [Photo] caption') == 'caption'
+    assert strip_view_once('[2000-01-01 00:00:00] Sender\n[View-once photo]') == '[2000-01-01 00:00:00] Sender'
+    assert title_text('Group', 'Telegram', 70, ('Messages 25–31 of 31', '25–31/31')).endswith('Messages 25–31 of 31')
+    assert title_text('Group', 'Telegram', 60, ('Messages 25–31 of 31', '25–31/31')).endswith('receipts      25–31/31')
+    assert title_text('Sample Group Alpha', 'WhatsApp …1234', 60, ('Messages 25–31 of 31', '25–31/31')) == \
+        'Sample Group Alpha · WhatsApp …1234 — Preview' + ' ' * 6 + '25–31/31'
+
+
 def self_test():
     assert config_root('/tmp/nchat-example') == Path('/tmp/nchat-example').resolve()
     assert config_root(environ={'HOME':'/tmp/nchat-peek-nonexistent-home',
@@ -954,7 +1186,7 @@ def self_test():
     assert config_root(environ={'NCHAT_CONFIG_DIR':'/tmp/nchat-custom'}) == Path('/tmp/nchat-custom').resolve()
     assert clean('a\x1b[31m\x07b') == 'a[31mb'
     assert wrap('abcdef',3) == ['abc','def']
-    assert image_box((100,100),80,24) == (38,19)
+    assert image_box((100,100),80,24) == (22,11)
     with tempfile.TemporaryDirectory(prefix='nchat-peek-test-') as directory:
         root = Path(directory).resolve()
         fake_home = root / 'home'
@@ -1003,8 +1235,9 @@ def self_test():
         assert chats[1]['name'] == 'Sample direct chat'
         assert 'Cached direct message' in read_messages(chats[1],root)[0]['text']
         messages = read_messages(chats[0],root)
-        assert len(messages) == 1 and 'Sample Sender' in messages[0]['text']
-        assert '(edited)' in messages[0]['text'] and '[deleted]' in messages[0]['text']
+        assert len(messages) == 1 and messages[0]['sender'] == 'Sample Sender'
+        assert messages[0]['edited'] and messages[0]['text'] == 'Synthetic message [deleted]'
+        assert messages[0]['quote'] == 'A quote'
         # Bound ids remain safe, and older caches work without custom columns.
         legacy = root / 'history' / 'Telegram_test' / 'db.sqlite'
         legacy.parent.mkdir(parents=True)
@@ -1020,7 +1253,7 @@ def self_test():
             db.execute('INSERT INTO messages VALUES (?,?,?,?,?,?,?,?)',
                        ("chat'quoted",'old','sender','Legacy text','','',2000000,1))
         legacy_chat = next(chat for chat in read_chats(root) if chat['profileId'] == 'Telegram_test')
-        assert 'You' in read_messages(legacy_chat,root)[0]['text']
+        assert read_messages(legacy_chat,root)[0]['sender'] == 'You'
         assert is_image_reference(info) and not cached_file(info)
         assert not refresh_attachment(messages[0])
         photo = root / 'synthetic-cached-photo.png'
@@ -1035,8 +1268,11 @@ def self_test():
         for message in protected:
             assert message_is_view_once(message) and inline_image_path(message) is None
             lines, placements = layout([message], {str(photo):(100,100)}, 80, 24, 0.5)
-            assert not placements and 'View-once photo' in lines
-            assert 'Hidden · Ctrl+V in nchat to view' in lines
+            texts = [row.text for row in lines]
+            assert not placements and 'View-once photo' in texts
+            assert 'Hidden · Ctrl+V in nchat to view' in texts
+            # One label only: the protocol's own "[View once] [Photo]" tag is not repeated.
+            assert not any('View once' in text or '[View-once' in text for text in texts), texts
             try:
                 queue_download(message, root / 'must-not-create')
             except ValueError as error:
@@ -1047,7 +1283,7 @@ def self_test():
         voice = {'text':'[View-once voice note]', 'fileInfo':''}
         assert message_is_view_once(voice)
         lines, placements = layout([voice], {}, 80, 24, 0.5)
-        assert not placements and 'View-once attachment' in lines
+        assert not placements and 'View-once attachment' in [row.text for row in lines]
         normal = {'text':'Normal photo', 'fileInfo':cached_info}
         assert not message_is_view_once(normal) and inline_image_path(normal) == str(photo)
         assert layout([normal], {str(photo):(100,100)}, 80, 24, 0.5)[1]
@@ -1089,6 +1325,7 @@ def self_test():
     round_trip_self_test()
     labels_self_test()
     footer_self_test()
+    reading_self_test()
     print('nchat-peek self-test passed (synthetic data only; view-once cached/uncached/legacy previews and downloads hidden)')
 
 
