@@ -512,6 +512,18 @@ func openFullImageInPreview(_ url: URL) {
     }
 }
 
+// Drafts live only in memory; quitting is the one action that loses them.
+func confirmQuitLosingDrafts(_ count: Int) -> Bool {
+    let alert = NSAlert()
+    alert.messageText = "Quit nchat Unread?"
+    alert.informativeText = count == 1 ? "You have an unsent draft. Drafts are kept only while the widget runs and will be lost." :
+        "You have \(count) unsent drafts. Drafts are kept only while the widget runs and will be lost."
+    alert.addButton(withTitle: "Cancel")
+    alert.addButton(withTitle: "Quit")
+    NSApplication.shared.activate(ignoringOtherApps: true)
+    return alert.runModal() == .alertSecondButtonReturn
+}
+
 final class MessageCard: NSView {
     override func draw(_ dirtyRect: NSRect) {
         NSColor.labelColor.withAlphaComponent(0.05).setFill()
@@ -580,14 +592,21 @@ final class ChatButton: NSButton {
     }
 }
 
-final class ReplyTextView: NSTextView {
+class ReplyTextView: NSTextView {
     var onSubmit: ((Bool) -> Void)?
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         let modifiers = event.modifierFlags.intersection([.command, .shift, .option, .control])
-        if window?.firstResponder === self, event.type == .keyDown, modifiers == [.command],
-           event.charactersIgnoringModifiers?.lowercased() == "a" {
-            selectAll(nil)
-            return true
+        if window?.firstResponder === self, event.type == .keyDown, modifiers == [.command] || modifiers == [.command, .shift] {
+            // Handled here as well as in the Edit menu: a popover's text view
+            // cannot rely on the hidden menu bar of an accessory app.
+            switch (event.charactersIgnoringModifiers?.lowercased(), modifiers.contains(.shift)) {
+            case ("a", false): selectAll(nil); return true
+            case ("x", false): cut(nil); return true
+            case ("v", false): paste(nil); return true
+            case ("z", false): undoManager?.undo(); return true
+            case ("z", true): undoManager?.redo(); return true
+            default: break
+            }
         }
         guard window?.firstResponder === self, event.type == .keyDown,
               event.keyCode == 36 || event.keyCode == 76,
@@ -643,6 +662,7 @@ final class UnreadPopoverController: NSViewController, NSTextViewDelegate {
     var onResize: ((NSSize) -> Void)?
     var onOpenImage: (URL) -> Void = openFullImageInPreview
     var onImageOpenError: (String) -> Void = imageOpenError
+    var confirmQuitWithDrafts: (Int) -> Bool = confirmQuitLosingDrafts
     var maxHeight: CGFloat = 760
     var width: CGFloat = 454
     var targetContentSize = NSSize(width: 454, height: 100)
@@ -708,7 +728,8 @@ final class UnreadPopoverController: NSViewController, NSTextViewDelegate {
         replyField.autoresizingMask = [.width]
         replyField.textContainer?.widthTracksTextView = true
         replyField.delegate = self
-        replyField.setAccessibilityLabel("Reply text. Command Return sends; Control Command Return sends and marks as read.")
+        replyField.allowsUndo = true
+        replyField.setAccessibilityLabel("Message text. Command Return sends; Control Command Return sends and marks as read.")
         replyField.onSubmit = { [weak self] markRead in self?.submitReply(markRead: markRead) }
         replyScroll.documentView = replyField
         composer.addSubview(replyScroll)
@@ -726,7 +747,8 @@ final class UnreadPopoverController: NSViewController, NSTextViewDelegate {
         cancel.action = #selector(closeComposer)
         cancel.isBordered = false
         cancel.frame = NSRect(x: width - 36, y: 5, width: 24, height: 24)
-        cancel.setAccessibilityLabel("Close reply and keep draft")
+        cancel.toolTip = "Close and keep draft"
+        cancel.setAccessibilityLabel("Close message and keep draft")
         composer.addSubview(cancel)
     }
 
@@ -1081,8 +1103,8 @@ final class UnreadPopoverController: NSViewController, NSTextViewDelegate {
                     y += label(errors[chat.key] ?? "Loading unread messages…", x: 60, y: y + 8, width: width - 85, secondary: true, lines: 2) + 24
                 }
                 if let reference = previews[chat.key]?.last, !reference.id.isEmpty {
-                    let reply = ChatButton(frame: NSRect(x: 54, y: y + 3, width: 82, height: 28))
-                    reply.title = "Reply…"
+                    let reply = ChatButton(frame: NSRect(x: 54, y: y + 3, width: 96, height: 28))
+                    reply.title = "Message…"
                     reply.bezelStyle = .rounded
                     reply.isBordered = true
                     reply.alignment = .left
@@ -1090,7 +1112,8 @@ final class UnreadPopoverController: NSViewController, NSTextViewDelegate {
                     reply.chat = chat
                     reply.target = self
                     reply.action = #selector(beginReply(_:))
-                    reply.setAccessibilityLabel("Reply to \(clean(chat.name)) on \(chat.service)")
+                    reply.setAccessibilityLabel("Message \(clean(chat.name)) on \(chat.service)")
+                    reply.toolTip = "Write a new message to this chat (not a quoted reply)"
                     document.addSubview(reply)
                     y += 38
                 }
@@ -1099,10 +1122,17 @@ final class UnreadPopoverController: NSViewController, NSTextViewDelegate {
         }
         for chat in draftChats.values.sorted(by: { $0.name < $1.name }) where
             !state.chats.contains(where: { $0.key == chat.key }) && !(drafts[chat.key] ?? "").isEmpty && replyChat?.key != chat.key {
-            let resume = ChatButton(frame: NSRect(x: 16, y: y + 4, width: width - 32, height: 30))
-            resume.title = "Resume reply to \(clean(chat.name)) · \(chat.service)"
-            resume.isBordered = false
+            let resume = ChatButton(frame: NSRect(x: 16, y: y + 4, width: width - 32, height: 28))
+            resume.title = "Resume draft to \(clean(chat.name)) · \(chat.service)"
+            resume.bezelStyle = .rounded
+            resume.isBordered = true
+            resume.font = .systemFont(ofSize: 12)
             resume.alignment = .left
+            resume.lineBreakMode = .byTruncatingTail
+            resume.sizeToFit()
+            resume.frame = NSRect(x: 16, y: y + 4, width: min(width - 32, resume.frame.width + 16), height: 28)
+            resume.toolTip = resume.title
+            resume.setAccessibilityLabel(resume.title)
             resume.chat = chat
             resume.target = self
             resume.action = #selector(beginReply(_:))
@@ -1145,16 +1175,32 @@ final class UnreadPopoverController: NSViewController, NSTextViewDelegate {
         }
         onOpenImage(url)
     }
-    @objc func quitApp() { onQuit?() }
+    @objc func quitApp() {
+        let count = unsentDraftCount
+        if count > 0 && !confirmQuitWithDrafts(count) { return }
+        onQuit?()
+    }
 
     @objc func beginReply(_ sender: ChatButton) {
         guard let chat = sender.chat, let reference = previews[chat.key]?.last?.id ?? draftReferences[chat.key], !reference.isEmpty else { return }
         saveDraft()
         replyChat = chat
         replyReference = reference
-        replyField.string = drafts[chat.key] ?? ""
+        setReplyText(drafts[chat.key] ?? "")
         rebuild()
         view.window?.makeFirstResponder(replyField)
+    }
+
+    // Programmatic replacements start a fresh undo history, so ⌘Z cannot
+    // replay another chat's typing into this draft.
+    func setReplyText(_ text: String) {
+        replyField.string = text
+        replyField.undoManager?.removeAllActions()
+    }
+
+    var unsentDraftCount: Int {
+        saveDraft()
+        return drafts.values.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }.count
     }
 
     func saveDraft() {
@@ -1169,14 +1215,14 @@ final class UnreadPopoverController: NSViewController, NSTextViewDelegate {
 
     func updateComposer() {
         guard let chat = replyChat else { return }
-        replyTitle.stringValue = "Reply to \(clean(chat.name)) · \(chat.service)"
+        replyTitle.stringValue = "Message \(clean(chat.name)) · \(chat.service)"
         replyTitle.toolTip = replyTitle.stringValue
         let text = replyField.string
         let busy = sending.contains(chat.key)
         sendButton.title = busy ? "Sending…" : "Send"
         sendButton.isEnabled = !busy && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
             text.utf16.count <= 4000 && unconfirmedTexts[chat.key] != text
-        replyStatus.stringValue = text.utf16.count > 4000 ? "Reply is too long (maximum 4,000 characters)." :
+        replyStatus.stringValue = text.utf16.count > 4000 ? "Message is too long (maximum 4,000 characters)." :
             (sendStatuses[chat.key] ?? "⌘Enter: Send · ⌃⌘Enter: Send and mark as read")
     }
 
@@ -1211,7 +1257,7 @@ final class UnreadPopoverController: NSViewController, NSTextViewDelegate {
         case .accepted:
             sendStatuses[chat.key] = "Submitted to \(chat.service)."
             if drafts[chat.key] == text { drafts[chat.key] = "" }
-            if replyChat?.key == chat.key && replyField.string == text { replyField.string = "" }
+            if replyChat?.key == chat.key && replyField.string == text { setReplyText("") }
         case .failed(let detail): sendStatuses[chat.key] = detail
         case .unknown:
             sendStatuses[chat.key] = "Send unconfirmed. Check the chat before resending."
@@ -1559,7 +1605,7 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             content.completeReply(chat, text: text, outcome: .failed("Test mode — nothing sent."))
             return
         }
-        content.sendStatuses[chat.key] = "Submitting reply…"
+        content.sendStatuses[chat.key] = "Submitting message…"
         content.updateComposer()
         let transport = replyTransport
         DispatchQueue.global(qos: .utility).async { [weak self] in
@@ -2184,7 +2230,7 @@ func selfTest() throws {
     controller.expanded = [chat.key]
     controller.previews[chat.key] = demoMessages()
     controller.rebuild()
-    let reply = controller.document.subviews.compactMap { $0 as? ChatButton }.first { $0.title == "Reply…" }!
+    let reply = controller.document.subviews.compactMap { $0 as? ChatButton }.first { $0.title == "Message…" }!
     var sends = 0
     controller.onSend = { selected, reference, text in
         assert(selected.key == chat.key && reference == "demo3" && text.contains("Draft 🐢"))
@@ -2215,11 +2261,28 @@ func selfTest() throws {
     assert(controller.replyField.string == "A different draft") // A late ack cannot erase newer typing.
     controller.closeComposer()
     assert(controller.drafts[chat.key] == "A different draft")
-    let resume = controller.document.subviews.compactMap { $0 as? ChatButton }.first { $0.title.hasPrefix("Resume reply") }!
+    let resume = controller.document.subviews.compactMap { $0 as? ChatButton }.first { $0.title.hasPrefix("Resume draft to") }!
+    assert(resume.title == "Resume draft to \(chat.name) · \(chat.service)" && resume.isBordered && resume.bezelStyle == .rounded)
+    assert(resume.frame.maxX <= 454 - 16)
+    var quitPrompts: [Int] = [], quits = 0, allowQuit = false
+    controller.confirmQuitWithDrafts = { quitPrompts.append($0); return allowQuit }
+    controller.onQuit = { quits += 1 }
+    controller.quitApp()
+    assert(quitPrompts == [1] && quits == 0) // Cancel keeps the widget and its draft.
+    allowQuit = true
+    controller.quitApp()
+    assert(quitPrompts == [1, 1] && quits == 1)
     resume.performClick(nil)
+    assert(controller.replyTitle.stringValue == "Message \(chat.name) · \(chat.service)")
+    assert(controller.closeReplyButton.toolTip == "Close and keep draft")
     assert(controller.replyField.string == "A different draft")
     controller.completeReply(chat, text: "A different draft", outcome: .accepted)
     assert(controller.replyField.string.isEmpty && controller.drafts[chat.key] == "")
+    quitPrompts.removeAll(); quits = 0
+    controller.quitApp()
+    assert(quitPrompts.isEmpty && quits == 1) // No unsent drafts: quit without asking.
+    controller.onQuit = nil
+    print("PASS: Message… composer naming, × tooltip, bordered Resume draft rows; Quit asks only when an unsent draft exists and Cancel keeps it")
     let keyboardWindow = NSWindow(contentRect: NSRect(x: -2000, y: -2000, width: 454, height: 300),
                                   styleMask: [.borderless], backing: .buffered, defer: false)
     keyboardWindow.isReleasedWhenClosed = false
@@ -2248,6 +2311,50 @@ func selfTest() throws {
     assert(controller.replyField.selectedRange() == NSRange(location: 0, length: controller.replyField.string.utf16.count))
     assert(keyboardSends == 0 && readTargets.isEmpty)
     print("PASS: focused reply ⌘A selects the entire multiline Unicode draft without sending or marking read")
+    assert(controller.replyField.allowsUndo)
+    controller.setReplyText("Undo base")
+    controller.replyField.setSelectedRange(NSRange(location: controller.replyField.string.utf16.count, length: 0))
+    controller.replyField.insertText(" typed 🐢", replacementRange: NSRange(location: NSNotFound, length: 0))
+    controller.replyField.breakUndoCoalescing()
+    assert(controller.replyField.string == "Undo base typed 🐢")
+    assert(key([.command], characters: "z", code: 6))
+    assert(controller.replyField.string == "Undo base")
+    assert(key([.command, .shift], characters: "z", code: 6))
+    assert(controller.replyField.string == "Undo base typed 🐢")
+    controller.setReplyText("Another chat's draft") // Switching drafts must not replay older typing.
+    assert(key([.command], characters: "z", code: 6) && controller.replyField.string == "Another chat's draft")
+    assert(keyboardSends == 0 && readTargets.isEmpty)
+    final class RecordingReplyView: ReplyTextView {
+        var calls: [String] = []
+        override func cut(_ sender: Any?) { calls.append("cut") }
+        override func paste(_ sender: Any?) { calls.append("paste") }
+    }
+    let recordingWindow = NSWindow(contentRect: NSRect(x: -2000, y: -2000, width: 200, height: 100),
+                                   styleMask: [.borderless], backing: .buffered, defer: false)
+    recordingWindow.isReleasedWhenClosed = false
+    let recording = RecordingReplyView(frame: NSRect(x: 0, y: 0, width: 200, height: 100))
+    recordingWindow.contentView = recording
+    assert(recordingWindow.makeFirstResponder(recording))
+    for (character, code) in [("x", UInt16(7)), ("v", UInt16(9))] {
+        let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [.command], timestamp: 0,
+            windowNumber: recordingWindow.windowNumber, context: nil, characters: character,
+            charactersIgnoringModifiers: character, isARepeat: false, keyCode: code)!
+        assert(recordingWindow.performKeyEquivalent(with: event))
+    }
+    assert(recording.calls == ["cut", "paste"]) // Never touches the real pasteboard in tests.
+    recordingWindow.close()
+    installCopyMenu()
+    let editItems = NSApplication.shared.mainMenu!.item(withTitle: "Edit")!.submenu!.items.filter { !$0.isSeparatorItem }
+    let expectedEdit: [(String, String, NSEvent.ModifierFlags, Selector)] = [
+        ("Undo", "z", [.command], Selector(("undo:"))), ("Redo", "z", [.command, .shift], Selector(("redo:"))),
+        ("Cut", "x", [.command], #selector(NSText.cut(_:))), ("Copy", "c", [.command], #selector(NSText.copy(_:))),
+        ("Paste", "v", [.command], #selector(NSText.paste(_:))), ("Select All", "a", [.command], #selector(NSText.selectAll(_:)))]
+    assert(editItems.count == expectedEdit.count)
+    for (item, expected) in zip(editItems, expectedEdit) {
+        assert(item.title == expected.0 && item.keyEquivalent == expected.1 &&
+               item.keyEquivalentModifierMask == expected.2 && item.action == expected.3 && item.target == nil)
+    }
+    print("PASS: reply box allows undo; ⌘Z/⇧⌘Z undo and redo typing, draft switches reset history; ⌘X/⌘V reach cut/paste; Edit menu has Undo, Redo, Cut, Copy, Paste and Select All via the responder chain")
     keyboardDraft()
     _ = key([.command, .shift])
     _ = key([.command, .option])
@@ -2364,7 +2471,7 @@ func selfTest() throws {
     navigation.content.expanded = [chat.key]
     navigation.content.previews[chat.key] = demoMessages()
     navigation.content.rebuild()
-    navigation.content.beginReply(navigation.content.document.subviews.compactMap { $0 as? ChatButton }.first { $0.title == "Reply…" }!)
+    navigation.content.beginReply(navigation.content.document.subviews.compactMap { $0 as? ChatButton }.first { $0.title == "Message…" }!)
     navigation.content.replyField.string = "Keep this draft"
     navigation.content.onCollapse = { navigation.collapseChats() }
     navigation.content.backButton.performClick(nil)
@@ -2374,7 +2481,7 @@ func selfTest() throws {
     navigation.content.expanded = [chat.key]
     navigation.content.previews[chat.key] = demoMessages()
     navigation.content.rebuild()
-    navigation.content.beginReply(navigation.content.document.subviews.compactMap { $0 as? ChatButton }.first { $0.title == "Reply…" }!)
+    navigation.content.beginReply(navigation.content.document.subviews.compactMap { $0 as? ChatButton }.first { $0.title == "Message…" }!)
     navigation.content.replyField.string = "Draft survives dismissal"
     navigation.popoverDidClose(Notification(name: NSPopover.didCloseNotification, object: navigation.popover))
     navigation.content.rebuild() // The next open rebuilds the same controller.
@@ -2450,7 +2557,7 @@ func renderUITests(_ directory: String) throws {
     controller.view.appearance = appearance
     controller.previews[chat.key] = demoMessages()
     controller.rebuild()
-    let reply = controller.document.subviews.compactMap { $0 as? ChatButton }.first { $0.title == "Reply…" }!
+    let reply = controller.document.subviews.compactMap { $0 as? ChatButton }.first { $0.title == "Message…" }!
     reply.performClick(nil)
     controller.replyField.string = "Sounds good, see you there!"
     controller.textDidChange(Notification(name: NSText.didChangeNotification))
@@ -2496,6 +2603,11 @@ func testPopoverLayout() {
     precondition(copyItem?.keyEquivalent == "c" && copyItem?.action == #selector(NSText.copy(_:)))
     let selectAllItem = NSApplication.shared.mainMenu?.item(withTitle: "Edit")?.submenu?.item(withTitle: "Select All")
     precondition(selectAllItem?.keyEquivalent == "a" && selectAllItem?.action == #selector(NSText.selectAll(_:)))
+    for (title, key, action) in [("Cut", "x", #selector(NSText.cut(_:))), ("Paste", "v", #selector(NSText.paste(_:))),
+                                 ("Undo", "z", Selector(("undo:"))), ("Redo", "z", Selector(("redo:")))] {
+        let item = NSApplication.shared.mainMenu?.item(withTitle: "Edit")?.submenu?.item(withTitle: title)
+        precondition(item?.keyEquivalent == key && item?.action == action, "Missing Edit menu item: \(title)")
+    }
     let host = NSWindow(contentRect: NSRect(x: -2000, y: -2000, width: 500, height: 100), styleMask: [.borderless], backing: .buffered, defer: false)
     let anchor = NSView(frame: NSRect(x: 0, y: 0, width: 30, height: 20))
     host.contentView!.addSubview(anchor)
@@ -2596,7 +2708,7 @@ func testPopoverLayout() {
     controller.polls.removeAll()
     controller.rebuild()
     settle("poll back to message preview")
-    let reply = controller.document.subviews.compactMap { $0 as? ChatButton }.first { $0.title == "Reply…" }!
+    let reply = controller.document.subviews.compactMap { $0 as? ChatButton }.first { $0.title == "Message…" }!
     reply.performClick(nil)
     controller.replyField.string = "Draft preserved"
     settle("reply composer")
@@ -2614,7 +2726,12 @@ func installCopyMenu() {
     let mainMenu = NSMenu()
     let editItem = NSMenuItem(title: "Edit", action: nil, keyEquivalent: "")
     let editMenu = NSMenu(title: "Edit")
+    editMenu.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+    editMenu.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "z").keyEquivalentModifierMask = [.command, .shift]
+    editMenu.addItem(.separator())
+    editMenu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
     editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+    editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
     editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
     mainMenu.addItem(editItem)
     mainMenu.setSubmenu(editMenu, for: editItem)
