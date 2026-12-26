@@ -829,7 +829,10 @@ Option+O for polls and Option+Shift+S for reaction identities. Actual bindings
 come from `/Users/bingl/.config/nchat/key.conf`. F1 lists every command with its
 live key. GNU Screen takes Ctrl+A, so line start is Ctrl+B (Cmd+Left in Kitty)
 and line end Ctrl+E (Cmd+Right). Escape cancels; Ctrl+C clears the composer or
-leaves message selection. F7 toggles read receipts and F8 marks a chat read.
+leaves message selection. F7 toggles read receipts and F8 marks the loaded
+unread messages read. Home/End only move within the composer; F9 jumps to the
+newest message. F1 never runs a command on a bare Enter, and asks before send,
+delete or quit.
 
 In the widget, Command+Enter sends and Control+Command+Enter sends then marks the
 captured chat messages read after acceptance. Plain Enter inserts a newline.

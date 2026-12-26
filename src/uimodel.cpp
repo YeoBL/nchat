@@ -792,10 +792,8 @@ void UiModel::Impl::OnKeyNextPage()
 
 bool UiModel::Impl::MoveEntryToLineEdge(bool p_Start)
 {
-  // Home/End edit the draft first: the first press moves to the start or end
-  // of the current line, and only a press already at that edge scrolls history.
-  if (GetSelectMessageActive() && !GetEditMessageActive()) return false;
-
+  // Moves to the start or end of the current line of the draft. Returns false
+  // when the cursor is already there; nothing else happens then.
   std::string profileId = m_CurrentChat.first;
   std::string chatId = m_CurrentChat.second;
   int& entryPos = m_EntryPos[profileId][chatId];
@@ -3801,7 +3799,7 @@ std::string UiModel::Impl::GetModeTag()
     const std::string markRead = UiKeyConfig::GetKeyDisplay("mark_read");
     const bool unread = HasUnreadIncoming(m_CurrentChat.first, m_CurrentChat.second);
     if (!tag.empty()) tag += " ";
-    tag += (unread && !markRead.empty()) ? "[RECEIPTS OFF: " + markRead + " marks read]" : "[RECEIPTS OFF]";
+    tag += (unread && !markRead.empty()) ? "[RECEIPTS OFF: " + markRead + " marks loaded messages read]" : "[RECEIPTS OFF]";
   }
 
   return tag;
@@ -3852,20 +3850,17 @@ void UiModel::Impl::OnKeyMarkRead()
   UpdateStatus();
 }
 
-std::string UiModel::Impl::GetModeContext()
+std::string UiModel::Impl::GetModeContext(int p_SnippetW)
 {
+  // Shown in the status bar while replying or editing; the help bar has the keys.
   static const bool modeHint = UiConfig::GetBool("entry_mode_hint");
   if (!modeHint) return "";
   if (!GetEditMessageActive() && !GetSelectMessageActive()) return "";
 
-  const std::string send = UiKeyConfig::GetKeyDisplay("send_msg");
-  const std::string escape = UiKeyConfig::GetKeyDisplay("escape");
   if (GetEditMessageActive())
   {
-    return "\xe2\x9c\x8e Editing your message \xc2\xb7 " + send + " save \xc2\xb7 " + escape + " cancel";
+    return "\xe2\x9c\x8e Editing your message";
   }
-
-  if (!GetSelectMessageActive()) return "";
 
   ChatMessage reply;
   AddQuoteFromSelectedMessage(reply);
@@ -3883,10 +3878,11 @@ std::string UiModel::Impl::GetModeContext()
 
   std::string text = reply.quotedText.substr(0, reply.quotedText.find('\n'));
   if (text.empty()) text = "message";
-  text = StrUtil::ToString(StrUtil::TrimWString(StrUtil::ToWString(text), 40));
+  text = StrUtil::ToString(StrUtil::TrimWString(StrUtil::ToWString(text), std::max(4, p_SnippetW)));
+  // "(edited quote)" comes before the snippet so trimming can't hide it.
   const bool customQuote = (m_ReplyQuotes.find(m_CurrentChat) != m_ReplyQuotes.end());
-  return "\xe2\x86\xb3 Reply to " + sender + ": \xe2\x80\x9c" + text + "\xe2\x80\x9d" +
-    (customQuote ? " (edited quote)" : "") + " \xc2\xb7 " + send + " send \xc2\xb7 " + escape + " cancel";
+  return "\xe2\x86\xb3 Reply to " + sender + (customQuote ? " (edited quote)" : "") + ": \xe2\x80\x9c" + text +
+    "\xe2\x80\x9d";
 }
 
 bool UiModel::Impl::GetListDialogActive()
@@ -5393,6 +5389,7 @@ void UiModel::KeyHandler(wint_t p_Key)
   static wint_t keyHome = UiKeyConfig::GetKey("home");
   static wint_t keyHistoryOldest = UiKeyConfig::GetKey("history_oldest");
   static wint_t keyHistoryNewest = UiKeyConfig::GetKey("history_newest");
+  static wint_t keyHistoryNewestAlt = UiKeyConfig::GetKey("history_newest_alt");
 
   static wint_t keySendMsg = UiKeyConfig::GetKey("send_msg");
   static wint_t keyNextChat = UiKeyConfig::GetKey("next_chat");
@@ -5524,32 +5521,18 @@ void UiModel::KeyHandler(wint_t p_Key)
     std::unique_lock<owned_mutex> lock(m_ModelMutex);
     GetImpl().OnKeyNextPage();
   }
-  else if (p_Key == keyHome)
+  else if ((p_Key == keyHome) || (p_Key == keyEnd))
   {
-    bool movedInEntry = false;
-    {
-      std::unique_lock<owned_mutex> lock(m_ModelMutex);
-      movedInEntry = GetImpl().MoveEntryToLineEdge(true);
-    }
-
-    if (!movedInEntry)
-    {
-      OnKeyHistoryOldest();
-    }
+    // Home/End (Fn-Left/Right on a MacBook) only ever move within the message
+    // being typed. History jumps have their own keys: F9, Option-< and Option->.
+    std::unique_lock<owned_mutex> lock(m_ModelMutex);
+    GetImpl().MoveEntryToLineEdge(p_Key == keyHome);
   }
   else if (p_Key == keyHistoryOldest)
   {
     OnKeyHistoryOldest();
   }
-  else if (p_Key == keyEnd)
-  {
-    std::unique_lock<owned_mutex> lock(m_ModelMutex);
-    if (!GetImpl().MoveEntryToLineEdge(false))
-    {
-      GetImpl().OnKeyEnd();
-    }
-  }
-  else if (p_Key == keyHistoryNewest)
+  else if ((p_Key == keyHistoryNewest) || (p_Key == keyHistoryNewestAlt))
   {
     std::unique_lock<owned_mutex> lock(m_ModelMutex);
     GetImpl().OnKeyEnd();
@@ -5759,19 +5742,26 @@ void UiModel::KeyHandler(wint_t p_Key)
 void UiModel::OnKeyCommandPalette()
 {
   bool selectActive = false;
+  bool editActive = false;
   bool readReceipts = true;
+  bool draftEmpty = true;
+  std::string chatName;
   {
     std::unique_lock<owned_mutex> lock(m_ModelMutex);
     GetImpl().AnyUserKeyInput();
-    selectActive = GetImpl().GetSelectMessageActive() && !GetImpl().GetEditMessageActive();
+    editActive = GetImpl().GetEditMessageActive();
+    selectActive = GetImpl().GetSelectMessageActive() && !editActive;
     readReceipts = GetImpl().m_ReadReceipts;
+    const auto& chat = GetImpl().m_CurrentChat;
+    draftEmpty = GetImpl().m_EntryStr[chat.first][chat.second].empty();
+    chatName = GetImpl().GetContactListName(chat.first, chat.second, true /*p_AllowId*/, true /*p_AllowAlias*/);
   }
 
   // Open modal dialog without model mutex held
   std::string action;
   {
     UiDialogParams params(this, "Commands and keys: type to search, Enter runs", 0.8, 0.8);
-    UiCommandPalette dialog(params, selectActive, readReceipts);
+    UiCommandPalette dialog(params, selectActive, readReceipts, editActive);
     if (dialog.Run())
     {
       action = dialog.GetSelectedAction();
@@ -5784,6 +5774,34 @@ void UiModel::OnKeyCommandPalette()
   }
 
   if (action.empty()) return;
+
+  // Sending, deleting and quitting from the palette always ask first, so a
+  // stray Enter can never send a draft. Deletion already asks when
+  // confirm_deletion is on; don't ask twice.
+  static const bool confirmDeletion = UiConfig::GetBool("confirm_deletion");
+  if (UiCommandNeedsConfirm(action))
+  {
+    std::string question;
+    if (action == "send_msg")
+    {
+      if (!draftEmpty)
+      {
+        question = editActive ? "Save this edit?" :
+          (selectActive ? "Send this reply to " : "Send this message to ") + chatName + "?";
+      }
+    }
+    else if (action == "quit")
+    {
+      // While syncing, quitting already asks.
+      if (!(Status::Get(Status::FlagSyncing) & Status::FlagSyncing)) question = "Quit nchat?";
+    }
+    else if (!confirmDeletion)
+    {
+      question = (action == "delete_msg") ? "Delete the selected message?" : "Delete or leave this chat?";
+    }
+
+    if (!question.empty() && !MessageDialog("Confirmation", question, 0.5, 5)) return;
+  }
 
   if (action == "toggle_top")
   {
@@ -6147,10 +6165,10 @@ std::string UiModel::GetModeTagLocked()
   return GetImpl().GetModeTag();
 }
 
-std::string UiModel::GetModeContextLocked()
+std::string UiModel::GetModeContextLocked(int p_SnippetW)
 {
   nc_assert(m_ModelMutex.owns_lock());
-  return GetImpl().GetModeContext();
+  return GetImpl().GetModeContext(p_SnippetW);
 }
 
 void UiModel::DownloadAttachmentLocked(const std::string& p_ProfileId, const std::string& p_ChatId,

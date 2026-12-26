@@ -26,6 +26,8 @@ protected:
   virtual void OnBack() = 0;
   virtual bool OnTimer() = 0;
   virtual void UpdateList() = 0;
+  // Whether Right acts like Enter. Dialogs that run commands turn this off.
+  virtual bool RightSelects() const { return true; }
 
   void UpdateFooter();
 

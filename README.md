@@ -70,14 +70,16 @@ Interactive Commands:
 Press F1 inside nchat for a searchable list of every command with its
 current key (Enter runs it). The lists below are the defaults.
 
-    F1          all commands and keys (search, Enter runs)
+    F1          all commands and keys (type to search, Enter runs; send,
+                delete and quit ask first)
     F2          account tools, topics, stories/status, recording and more
     F3          search cached messages across chats with filters
     F4          local chat folders
     F5          local bookmarks
     F6          select multiple messages and review bulk actions
     F7          read receipts on/off (default on; saved as read_receipts)
-    F8          mark current chat read (useful with receipts off)
+    F8          mark loaded unread messages read (useful with receipts off)
+    F9          newest message (no Option needed)
     Esc         cancel: close dialog, stop editing, leave message selection
     Alt-<       oldest message (loads full history)
     Alt->       newest message
@@ -135,7 +137,7 @@ Interactive Commands for Text Input:
     Ctrl-b      move cursor to start of line (Cmd-Left with kitty-nchat.conf)
     Ctrl-c      clear input buffer, or leave message selection
     Ctrl-e      move cursor to end of line (Cmd-Right with kitty-nchat.conf)
-    Home/End    start/end of line; press again to jump to oldest/newest message
+    Home/End    start/end of line (Fn-Left/Right on a MacBook); never scrolls
     Ctrl-k      delete from cursor to end of line
     Ctrl-u      delete from cursor to start of line
     Alt-Left    move cursor backward one word

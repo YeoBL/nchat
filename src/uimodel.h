@@ -198,7 +198,7 @@ private:
     void OnKeyToggleReadReceipts();
     void OnKeyMarkRead();
     bool HasUnreadIncoming(const std::string& p_ProfileId, const std::string& p_ChatId);
-    std::string GetModeContext();
+    std::string GetModeContext(int p_SnippetW = 40);
     void LeaveSelectMessage();
     void SelectNewestMessage();
     bool PreEditMsg(std::string& p_ProfileId, std::string& p_ChatId, std::string& p_MsgId,
@@ -431,7 +431,7 @@ public:
   std::string GetProfileSuffixLocked(const std::string& p_ProfileId);
   bool GetSelectMessageActiveLocked();
   std::string GetModeTagLocked();
-  std::string GetModeContextLocked();
+  std::string GetModeContextLocked(int p_SnippetW = 40);
 
   void DownloadAttachmentLocked(const std::string& p_ProfileId, const std::string& p_ChatId, const std::string& p_MsgId,
                                 const std::string& p_FileId, DownloadFileAction p_DownloadFileAction);

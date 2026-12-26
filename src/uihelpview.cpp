@@ -104,9 +104,12 @@ void UiHelpView::Draw()
   {
     std::vector<std::wstring> helpItems;
     AppendHelpItem("send_msg", "Send", helpItems);
+    AppendHelpItem("begin_line_alt", "Line start", helpItems);
+    AppendHelpItem("end_line", "Line end", helpItems);
     AppendHelpItem("up", "Select message", helpItems);
     AppendHelpItem("next_chat", "Next chat", helpItems);
     AppendHelpItem("unread_chat", "Next unread", helpItems);
+    AppendHelpItem("history_newest_alt", "Newest", helpItems);
     AppendHelpItem("goto_chat", "Go to chat", helpItems);
     AppendHelpItem("select_emoji", "Emoji", helpItems);
     AppendHelpItem("transfer", "Send file", helpItems);

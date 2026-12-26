@@ -187,7 +187,7 @@ void TestTextKeys()
 
 void TestUnboundKeysAreIgnored(UiModel& model)
 {
-  model.KeyHandler(UiKeyConfig::GetOffsettedKeyCode(KEY_F(9), true));
+  model.KeyHandler(UiKeyConfig::GetOffsettedKeyCode(KEY_F(10), true));
   model.KeyHandler(UiKeyConfig::GetOffsettedKeyCode(KEY_IC, true));
   assert(Entry(model).empty());
   Type(model, L"hi");
@@ -249,23 +249,37 @@ void TestLineNavigation(UiModel& model)
   assert(pos() == 4);
   model.KeyHandler(UiKeyConfig::GetKey("end_line"));
   assert(pos() == 13);
-  model.KeyHandler(UiKeyConfig::GetKey("home")); // first press: start of line
+  model.KeyHandler(UiKeyConfig::GetKey("home")); // start of line
   assert(pos() == 4);
   assert(!impl.GetSelectMessageActive());
-  model.KeyHandler(UiKeyConfig::GetKey("end")); // first press: end of line
+  model.KeyHandler(UiKeyConfig::GetKey("home")); // already there: nothing else happens
+  assert(pos() == 4);
+  model.KeyHandler(UiKeyConfig::GetKey("end")); // end of line
   assert(pos() == 13);
-  model.KeyHandler(UiKeyConfig::GetKey("end")); // already there: newest message, draft kept
+  model.KeyHandler(UiKeyConfig::GetKey("end")); // already there: draft and history untouched
   assert(pos() == 13 && Entry(model) == L"one\ntwo words");
 
-  // Option-< and Option-> always move through history, never the cursor.
+  // Option-<, Option-> and F9 move through history, never the cursor.
   impl.SetSelectMessageActive(true);
   model.KeyHandler(UiKeyConfig::GetKey("history_newest"));
   assert(!impl.GetSelectMessageActive());
   assert(pos() == 13);
+  impl.SetSelectMessageActive(true);
+  assert(UiKeyConfig::GetKeyDisplay("history_newest_alt") == "F9");
+  model.KeyHandler(UiKeyConfig::GetKey("history_newest_alt"));
+  assert(!impl.GetSelectMessageActive());
+  assert(pos() == 13);
 
   model.KeyHandler(UiKeyConfig::GetKey("cancel"));
   model.KeyHandler(UiKeyConfig::GetKey("cancel"));
   model.KeyHandler(UiKeyConfig::GetKey("cancel"));
+
+  // With an empty draft, Home/End do nothing at all: no full-history load.
+  assert(Entry(model).empty());
+  model.KeyHandler(UiKeyConfig::GetKey("home"));
+  model.KeyHandler(UiKeyConfig::GetKey("end"));
+  assert(!impl.m_HomeFetchAll && !impl.GetSelectMessageActive());
+  assert(impl.m_MessageOffset[profile][chat] == 0);
 }
 
 void TestModeIndicator(UiModel& model)
@@ -280,10 +294,19 @@ void TestModeIndicator(UiModel& model)
   const std::string context = impl.GetModeContext();
   assert(context.find("Reply to Test alpha") != std::string::npos);
   assert(context.find("First synthetic message") != std::string::npos);
-  assert(context.find("^X send") != std::string::npos);
+  // Short snippets for narrow status bars; an edited quote is named first.
+  assert(impl.GetModeContext(8).find("First s") != std::string::npos);
+  assert(impl.GetModeContext(8).find("synthetic message") == std::string::npos);
+  impl.m_ReplyQuotes[model.GetCurrentChatLocked()] = { "m1", "Custom quote" };
+  assert(impl.GetModeContext(8).find("Reply to Test alpha (edited quote): ") != std::string::npos);
+  impl.m_ReplyQuotes.erase(model.GetCurrentChatLocked());
   Draw(model);
-  assert(OnScreen("[SELECT]"));
-  assert(OnScreen("Reply to Test alpha"));
+  // The target is in the status bar, above the message box; the box keeps
+  // all of its rows for typing.
+  const int statusRow = LINES - 1 /*help*/ - model.GetImpl().m_View->m_EntryHeight - 1;
+  assert(Row(statusRow).find("[SELECT]") != std::string::npos);
+  assert(Row(statusRow).find("Reply to Test alpha") != std::string::npos);
+  assert(Row(statusRow + 1).find("Reply to") == std::string::npos);
   model.KeyHandler(UiKeyConfig::GetKey("escape"));
   assert(impl.GetModeTag().empty());
   Draw(model);
@@ -313,8 +336,8 @@ void TestReadReceiptsMode(UiModel& model, FakeProtocol& protocol)
   Draw(model);
   assert(protocol.Count(MarkMessageReadRequestType) == before);
   assert(!impl.m_Messages[Profile]["alpha"]["u1"].isRead);
-  assert(impl.GetModeTag().find("RECEIPTS OFF: F8 marks read") != std::string::npos);
-  assert(OnScreen("[RECEIPTS OFF: F8 marks read]"));
+  assert(impl.GetModeTag().find("RECEIPTS OFF: F8 marks loaded messages read") != std::string::npos);
+  assert(OnScreen("[RECEIPTS OFF: F8 marks loaded messages read]"));
 
   model.KeyHandler(UiKeyConfig::GetKey("mark_read"));
   assert(protocol.Count(MarkMessageReadRequestType) == before + 1);
@@ -330,14 +353,51 @@ void TestReadReceiptsMode(UiModel& model, FakeProtocol& protocol)
   assert(impl.GetModeTag().empty());
 }
 
-void TestCommandPalette(UiModel& model)
+void TestCommandPalette(UiModel& model, FakeProtocol& protocol)
 {
   auto& impl = model.GetImpl();
-  // Every command names a real key.conf action (or a palette-only one).
+  // Every command names a real key.conf action (or a palette-only one), and
+  // has a default key, so none is silently left out of the list.
   for (const auto& command : UiCommands())
   {
-    assert(command.action == "select_message" || !UiKeyConfig::GetStr(command.action).empty());
+    if ((command.action == "select_message") || (command.action == "toggle_top")) continue;
+    assert(!UiKeyConfig::GetStr(command.action).empty());
+    assert(!UiKeyConfig::GetKeyDisplay(command.action).empty());
   }
+
+  // Titles follow the mode, so the palette says what Enter will do.
+  const UiCommand send = UiCommands().front();
+  assert(send.action == "send_msg");
+  assert(UiCommandTitle(send, false, false) == "Send message");
+  assert(UiCommandTitle(send, true, false) == "Reply to selected message");
+  assert(UiCommandTitle(send, false, true) == "Save edit");
+  assert(UiCommandNeedsConfirm("send_msg") && UiCommandNeedsConfirm("quit"));
+  assert(!UiCommandNeedsConfirm("goto_chat"));
+
+  // F1 then Enter, or F1 then Right, never runs anything: the first row is a
+  // hint. The draft stays and nothing is sent.
+  Type(model, L"keep me");
+  const int sends = protocol.Count(SendMessageRequestType);
+  RawKey("Type to search", UiKeyConfig::GetKey("ok"));
+  RawKey("", UiKeyConfig::GetKey("right"));
+  RawKey("", UiKeyConfig::GetKey("escape"));
+  model.KeyHandler(UiKeyConfig::GetKey("command_palette"));
+  assert(input.empty());
+  assert(Entry(model) == L"keep me");
+  assert(protocol.Count(SendMessageRequestType) == sends);
+
+  // Choosing Send asks first; saying no keeps the draft.
+  RawKey("Commands and keys", 0);
+  for (const char c : std::string("send message")) RawKey("", (wint_t)c);
+  RawKey("Send message", UiKeyConfig::GetKey("ok"));
+  RawKey("Send this message to Test alpha?", UiKeyConfig::GetKey("escape"));
+  model.KeyHandler(UiKeyConfig::GetKey("command_palette"));
+  assert(input.empty());
+  assert(Entry(model) == L"keep me");
+  assert(protocol.Count(SendMessageRequestType) == sends);
+  model.KeyHandler(UiKeyConfig::GetKey("cancel"));
+  model.KeyHandler(UiKeyConfig::GetKey("cancel"));
+  model.KeyHandler(UiKeyConfig::GetKey("cancel"));
 
   // Searching by a synonym finds the command and shows its live key.
   RawKey("Commands and keys", 0);
@@ -358,6 +418,8 @@ void TestCommandPalette(UiModel& model)
   // Message commands say they need a selection until one exists.
   RawKey("Commands and keys", 0);
   for (const char c : std::string("react")) RawKey("", (wint_t)c);
+  // Enter on it keeps the palette open instead of closing and doing nothing.
+  RawKey("(select a message first)", UiKeyConfig::GetKey("ok"));
   RawKey("(select a message first)", UiKeyConfig::GetKey("escape"));
   model.KeyHandler(UiKeyConfig::GetKey("command_palette"));
   assert(input.empty());
@@ -412,9 +474,21 @@ void TestPerAccountStatus()
   Status::Set(whatsapp, Status::FlagOffline);
   model.GetImpl().m_View->Draw();
   const std::string top = Row(0);
-  assert(top.find("TG Online") != std::string::npos);
-  assert(top.find("WA Offline") != std::string::npos);
+  // Full names right after the app name; the offline account comes first.
+  assert(top.find(" nchat  WhatsApp Offline \xc2\xb7 Telegram Online") == 0);
   model.Cleanup();
+
+  // Narrow bars fall back to WA/TG, then trim; never a negative pad.
+  std::vector<std::pair<int, int>> spans;
+  const std::vector<std::pair<std::string, uint32_t>> accounts = {
+    { "Telegram_x", Status::FlagOnline }, { "WhatsAppMd_x", Status::FlagOffline } };
+  assert(UiTopView::LayoutAccounts(accounts, 200, spans) == L"WhatsApp Offline \x00B7 Telegram Online");
+  assert(spans.size() == 1 && spans[0].first == 0 && spans[0].second == 16);
+  assert(UiTopView::LayoutAccounts(accounts, 22, spans) == L"WA Offline \x00B7 TG Online");
+  assert(StrUtil::WStringWidth(UiTopView::LayoutAccounts(accounts, 5, spans)) <= 5);
+  assert(UiTopView::LayoutAccounts(accounts, -3, spans).empty());
+  assert(UiTopView::IsAccountAlert(Status::FlagOnline | Status::FlagConnecting));
+  assert(!UiTopView::IsAccountAlert(Status::FlagOnline | Status::FlagSyncing));
 }
 
 void TestHistoryDividers()
@@ -483,6 +557,9 @@ void TestHelpShowsFunctionKeys(UiModel& model)
   assert(pages.find("F3 Search all") != std::string::npos);
   assert(pages.find("F7 Receipts on/off") != std::string::npos);
   assert(pages.find("^X Send") != std::string::npos);
+  assert(pages.find("^B Line start") != std::string::npos);
+  assert(pages.find("^E Line end") != std::string::npos);
+  assert(pages.find("F9 Newest") != std::string::npos);
   assert(pages.find("JumpUnrd") == std::string::npos); // no cryptic labels left
 
   // At 160 columns the default hints fit on one line, so there are no pages.
@@ -567,7 +644,7 @@ int main()
     TestLineNavigation(model);
     TestModeIndicator(model);
     TestReadReceiptsMode(model, *protocol);
-    TestCommandPalette(model);
+    TestCommandPalette(model, *protocol);
     TestChatList(model);
     model.Cleanup();
   }

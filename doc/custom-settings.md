@@ -393,7 +393,11 @@ expired attachment.
 
 - **F1 command palette.** Every command in plain words with its live key.
   Type to search (synonyms work: "seen" finds read receipts), Enter runs.
-  Message commands say when they need a selected message.
+  The unfiltered list starts on a hint row, so F1 then Enter does nothing, and
+  Right never runs a command. Message commands say when they need a selected
+  message and stay put if chosen without one. Titles follow the mode (Reply to
+  selected message, Save edit, Cancel edit). Send, Quit and, when
+  `confirm_deletion=0`, Delete ask before running from the palette.
 - **Help bar.** A few plain-word hints per mode, always ending in
   `F1 All commands` on every page.
 - **Escape** (`escape=KEY_ESC` in `key.conf`) closes dialogs, cancels editing
@@ -402,24 +406,33 @@ expired attachment.
 - **Line start/end on a MacBook.** GNU Screen takes Ctrl+A, so
   `begin_line_alt=KEY_CTRLB` adds Ctrl+B. `utils/kitty-nchat.conf` maps
   Cmd+Left/Right to Ctrl+B/Ctrl+E, Option+Left/Right to word moves and
-  Cmd+Backspace to delete to line start. Home/End move within the line first
-  and jump to the oldest/newest message only when already at that edge;
-  Option+< / Option+> (`history_oldest`, `history_newest`) always jump.
-- **Mode indicator.** The status bar starts with `[SELECT]` or `[EDIT]`; the
-  message box's first row says who ^X replies to, or that ^X saves an edit
-  (`entry_mode_hint=0` hides that row).
+  Cmd+Backspace to delete to line start. Home/End (Fn+Left/Right on a
+  MacBook) only move within the line and never scroll the history. F9
+  (`history_newest_alt`) and Option+> (`history_newest`) jump to the newest
+  message; Option+< (`history_oldest`) loads the full history and jumps to the
+  oldest. The help bar shows ^B, ^E and F9.
+- **Mode indicator.** The status bar starts with `[SELECT]` or `[EDIT]`,
+  followed by who ^X replies to (`↳ Reply to NAME: “snippet”`, with
+  `(edited quote)` before the snippet) or `✎ Editing your message`. All four
+  message-box rows stay free for typing. `entry_mode_hint=0` hides the
+  reply/edit text.
 - **Read receipts.** F7 (`toggle_read_receipts`) switches between sending
   receipts (default) and not sending them; the choice is saved as
   `read_receipts` in `ui.conf`. With receipts off nothing is marked read by
-  viewing, and F8 (`mark_read`) marks the current chat read. The status bar shows
-  `[RECEIPTS OFF]`, plus the F8 hint when the chat has unread messages.
+  viewing, and F8 (`mark_read`) marks the loaded unread messages in the current
+  chat read. The status bar shows `[RECEIPTS OFF]`, or
+  `[RECEIPTS OFF: F8 marks loaded messages read]` when the chat has unread
+  messages.
 - **Chat list.** `list_width_auto=1` sizes the list to about a seventh of the
   terminal (14–32 columns, never below `list_width`); Option+, / Option+. switch
   it off. Rows show the last-activity time (`list_show_time`), a W/T service
   marker with several accounts (`list_service_marker`), bold unread chats and
   dim muted chats. No unread counts until unread state is reliable.
-- **Top bar.** With several accounts it reads e.g. `WA Online · TG Syncing`
-  (`top_status_per_account=0` restores one word).
+- **Top bar.** With several accounts it reads e.g.
+  `nchat  WhatsApp Online · Telegram Syncing`, right after the app name.
+  Offline or connecting accounts come first and are drawn inverted. Narrow
+  terminals fall back to `WA`/`TG` (`top_status_per_account=0` restores one
+  word at the right).
 - **History.** Date rows between days (`history_date_divider`) and a
   `New messages` row above the first message that was unread when the chat
   opened (`history_unread_divider`). They reuse the existing gap row.

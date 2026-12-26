@@ -16,6 +16,17 @@ share an implementation commit. Checks below describe the final integrated
 build, not a claim that every reconstructed intermediate backend snapshot was
 independently runnable. The widget snapshots were independently compiled.
 
+## Keyboard and interface follow-up — 26 December 2026
+
+From the third panel round (`plan-v2`) and the user's choices. Settings are listed in `doc/custom-settings.md`.
+
+| Change | Access / effect | Implementation commit | Verification / limits |
+|---|---|---|---|
+| F1 palette never runs a command by accident | F1 then Enter or Right does nothing: the unfiltered list starts on a hint row and Right no longer selects. Commands needing a selected message stay put. Send, Quit and (with `confirm_deletion=0`) Delete ask first. Titles follow the mode (Reply to selected message, Save edit, Cancel edit, Leave message selection). | [bb908fd2](https://github.com/YeoBL/nchat/commit/bb908fd2) | Offline `utils/test-ux.sh` checks F1→Enter and F1→Right keep the draft and send nothing, that declining the Send confirmation sends nothing, and that every listed command has a default key. |
+| Home/End stay in the message box; F9 newest | Home/End (Fn+Left/Right on a MacBook) only move within the line, even in an empty draft, instead of loading the full history. F9 (`history_newest_alt`) jumps to the newest message; Option+< / Option+> are unchanged. The help bar adds ^B Line start, ^E Line end, F9 Newest. | [100202f6](https://github.com/YeoBL/nchat/commit/100202f6) | Offline `utils/test-ux.sh`. Whether F9 needs Fn depends on the macOS keyboard setting. |
+| Account status beside the app name | The top bar reads `nchat  WhatsApp Online · Telegram Online`. Offline or connecting accounts come first, drawn inverted. Narrow bars fall back to WA/TG, then trim; the padding can no longer go negative. | [3898440c](https://github.com/YeoBL/nchat/commit/3898440c) | Offline `utils/test-ux.sh` checks order, fallback and trimming. |
+| Reply/edit target in the status bar | `↳ Reply to NAME: “snippet”` or `✎ Editing your message` follows `[SELECT]` / `[EDIT]` in the status bar; the message box keeps all four rows for typing. `(edited quote)` precedes the snippet. With receipts off the status reads `F8 marks loaded messages read`. | [e7d30c49](https://github.com/YeoBL/nchat/commit/e7d30c49) | Offline `utils/test-ux.sh` checks the status row and that the box has no hint row. |
+
 ## Menu-bar icon colour by service — 26 December 2026
 
 | Change | Access / effect | Implementation commit | Verification / limits |
