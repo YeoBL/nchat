@@ -438,11 +438,17 @@ def reflow_top(anchor, lines, messages):
 
 
 def match_top(lines, messages, row, page):
-    """Scroll position for a match: its message's header (and date line)
-    at the top, unless the match would then fall below the screen."""
+    """Keep the match visible with its sender and date when they fit."""
     msg = lines[row].msg
-    start = messages[msg]['_start'] if msg is not None else row
-    top = start if row - start < page else row - 1
+    top = row
+    if msg is not None:
+        message = messages[msg]
+        if row - message['_start'] < page:
+            top = message['_start']
+        elif row - message['_header'] < page:
+            top = message['_header']
+        else:
+            top = row - min(1, page - 1)
     return max(0, min(top, len(lines) - page))
 
 
@@ -1372,6 +1378,11 @@ def search_self_test():
     assert find_matches(chat, lines, 'a.b') == ([], {})  # literal text, not a pattern
     # A match keeps its message's header (and date line) on screen.
     assert match_top(lines, chat, 3, 5) == chat[0]['_start'] == 0
+    edge_chat = [dict(sender='Sender', timeSent=day, text='line\n' * 6 + 'needle\n' + 'more\n' * 8)]
+    lines, _ = layout(edge_chat, {}, 40, 10, 0.5)
+    row = find_matches(edge_chat, lines, 'needle')[0][0]
+    assert row == 8 and edge_chat[0]['_header'] == 1
+    assert match_top(lines, edge_chat, row, 8) == 1, 'The date displaced the sender'
     long_chat = [dict(sender='S', timeSent=day, text='\n'.join(['line %d' % n for n in range(30)] + ['needle'] +
                                                                 ['more %d' % n for n in range(30)]))]
     lines, _ = layout(long_chat, {}, 40, 24, 0.5)
