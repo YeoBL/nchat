@@ -80,6 +80,18 @@ static int64_t SteadyTimeMSec()
 
 static constexpr int64_t PresenceAvailabilityIntervalMs = 5 * 60 * 1000;
 
+static size_t GetPresencePollCount(const std::string& p_ProfileId)
+{
+  const auto service = PresenceContacts::Service(p_ProfileId);
+  std::string overrideCount;
+  if (service == "Telegram") overrideCount = UiConfig::GetStr("presence_poll_count_telegram");
+  if (service == "WhatsApp") overrideCount = UiConfig::GetStr("presence_poll_count_whatsapp");
+
+  // IsInteger accepts only digits, preserving the distinction between 0 and -1.
+  if (StrUtil::IsInteger(overrideCount)) return static_cast<size_t>(StrUtil::ToInteger(overrideCount));
+  return static_cast<size_t>(std::max(0, UiConfig::GetNum("presence_poll_count")));
+}
+
 static bool HasIdSuffix(const std::string& p_Id, const std::string& p_Suffix)
 {
   return p_Id.size() >= p_Suffix.size() &&
@@ -2164,7 +2176,7 @@ void UiModel::Impl::MessageHandler(std::shared_ptr<ServiceMessage> p_ServiceMess
         LOG_TRACE(setStatusNotify->success ? "set status ok" : "set status failed");
         if (setStatusNotify->success && setStatusNotify->isOnline &&
             m_NextPresenceAvailabilityMs.count(profileId) &&
-            UiConfig::GetNum("presence_poll_enabled") != 0 && UiConfig::GetNum("presence_poll_count") > 0)
+            UiConfig::GetNum("presence_poll_enabled") != 0 && GetPresencePollCount(profileId) > 0)
         {
           LOG_TRACE("renew presence subscriptions after available: %s", profileId.c_str());
           m_PresencePoller.RefreshSubscriptions(profileId);
@@ -2356,7 +2368,7 @@ void UiModel::Impl::MessageHandler(std::shared_ptr<ServiceMessage> p_ServiceMess
           // value presented as the peer's current shared status.
           m_UserTimeSeen[profileId].erase(userId);
         }
-        if (UiConfig::GetNum("presence_poll_enabled") != 0)
+        if (UiConfig::GetNum("presence_poll_enabled") != 0 && GetPresencePollCount(profileId) > 0)
         {
           m_PresencePoller.RecordStatus(SteadyTimeMSec(), TimeUtil::GetCurrentTimeMSec(),
                                         profileId, userId, isOnline, timeSeen, recently);
@@ -2809,14 +2821,23 @@ void UiModel::Impl::RefreshPresenceAvailability(int64_t p_SteadyMs)
   }
 }
 
-void UiModel::Impl::SelectPresenceContacts(size_t p_Count)
+void UiModel::Impl::SelectPresenceContacts()
 {
-  std::vector<PresenceContacts::Contact> contacts;
+  std::map<std::string, size_t> counts;
   for (const auto& profile : m_Protocols)
+    if (profile.second->HasFeature(FeatureBackgroundPresencePoll))
+      counts.emplace(profile.first, GetPresencePollCount(profile.first));
+  if (std::none_of(counts.begin(), counts.end(), [](const auto& profile) { return profile.second > 0; }))
   {
-    if (!profile.second->HasFeature(FeatureBackgroundPresencePoll)) continue;
+    m_PresenceContacts.clear();
+    return;
+  }
+
+  std::vector<PresenceContacts::Contact> contacts;
+  for (const auto& profile : counts)
+  {
     const auto& profileId = profile.first;
-    const auto selfId = profile.second->GetSelfId();
+    const auto selfId = m_Protocols.at(profileId)->GetSelfId();
     const auto book = m_ContactInfos.find(profileId);
     auto eligible = [&](const std::string& id) {
       if (id == selfId || GetChatInfoIsGroup(profileId, id) ||
@@ -2849,7 +2870,7 @@ void UiModel::Impl::SelectPresenceContacts(size_t p_Count)
   const auto links = PresenceContacts::ReadLinks(FileUtil::GetApplicationDir() + "/presence-contact-links.json", error);
   if (!error.empty() && error != m_PresenceLinksError) LOG_WARNING("%s; using automatic presence matches", error.c_str());
   m_PresenceLinksError = error;
-  m_PresenceContacts = PresenceContacts::Select(std::move(contacts), p_Count, links);
+  m_PresenceContacts = PresenceContacts::Select(std::move(contacts), counts, links);
 }
 
 void UiModel::Impl::ProcessPresencePoll()
@@ -2889,18 +2910,12 @@ void UiModel::Impl::ProcessPresencePoll()
   const int64_t telegramIntervalSec =
     std::max<int64_t>(5, UiConfig::GetNum("presence_poll_telegram_interval"));
   const int64_t telegramIntervalMs = telegramIntervalSec * 1000;
-  const int64_t pollCountRaw = UiConfig::GetNum("presence_poll_count");
-  if (pollCountRaw <= 0)
-  {
-    return; // a non-positive count disables polling
-  }
-  const size_t pollCount = static_cast<size_t>(pollCountRaw);
   // Rebuild the shared contact graph at most once per second. Scheduling
   // still ticks normally, including disconnect and hidden-status handling.
   if (steadyMs >= m_NextPresenceSelectionMs)
   {
     m_NextPresenceSelectionMs = steadyMs + 1000;
-    SelectPresenceContacts(pollCount);
+    SelectPresenceContacts();
   }
   const int64_t hiddenDetectMs =
     1000 * std::max<int64_t>(0, UiConfig::GetNum("presence_poll_hidden_detect_sec"));

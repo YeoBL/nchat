@@ -126,7 +126,8 @@ inline std::vector<Link> ReadLinks(const std::string& path, std::string& error)
   return links;
 }
 
-inline Selection Select(std::vector<Contact> contacts, size_t count, const std::vector<Link>& links)
+inline Selection Select(std::vector<Contact> contacts, const std::map<std::string, size_t>& counts,
+                        const std::vector<Link>& links)
 {
   std::sort(contacts.begin(), contacts.end(), [](const Contact& left, const Contact& right) {
     if (left.key.first != right.key.first) return left.key.first < right.key.first;
@@ -163,7 +164,7 @@ inline Selection Select(std::vector<Contact> contacts, size_t count, const std::
   std::map<Key, int64_t> selected;
   std::map<std::string, size_t> ranks;
   for (const auto& contact : contacts)
-    if (contact.hasChat && ranks[contact.key.first]++ < count)
+    if (contact.hasChat && ranks[contact.key.first]++ < counts.at(contact.key.first))
     {
       const auto key = root(contact.key);
       selected[key] = std::max(selected[key], contact.lastMessageTime);
@@ -175,8 +176,10 @@ inline Selection Select(std::vector<Contact> contacts, size_t count, const std::
     return timeA > timeB;
   });
   Selection result;
+  // Zero-count profiles can link identities, but cannot contribute polls.
   for (const auto& contact : contacts)
-    if (selected.count(root(contact.key))) result[contact.key.first].push_back(contact.key.second);
+    if (counts.at(contact.key.first) > 0 && selected.count(root(contact.key)))
+      result[contact.key.first].push_back(contact.key.second);
   return result;
 }
 }

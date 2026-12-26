@@ -490,26 +490,27 @@ static void TestPairedPresencePoll()
   // Viewer link edits are picked up on the next selection refresh. Invalid
   // snapshots fall back to phone matches and cannot add arbitrary identities.
   FileUtil::WriteFile(linksPath, "{\"version\":1,\"links\":[[false,false]]}");
-  model.SelectPresenceContacts(1);
+  model.SelectPresenceContacts();
   assert(!model.m_PresenceLinksError.empty());
   assert(model.m_PresenceContacts.at(whatsapp).size() == 3);
   FileUtil::WriteFile(linksPath, links); assert(chmod(linksPath.c_str(), 0644) == 0);
-  model.SelectPresenceContacts(1);
+  model.SelectPresenceContacts();
   assert(!model.m_PresenceLinksError.empty());
   assert(model.m_PresenceContacts.at(whatsapp).size() == 3);
   assert(chmod(linksPath.c_str(), 0600) == 0);
-  model.SelectPresenceContacts(1);
+  model.SelectPresenceContacts();
   assert(model.m_PresenceLinksError.empty());
   assert(model.m_PresenceContacts.at(whatsapp).size() == 4);
   assert(unlink(linksPath.c_str()) == 0);
   assert(symlink("missing", linksPath.c_str()) == 0);
-  model.SelectPresenceContacts(1);
+  model.SelectPresenceContacts();
   assert(!model.m_PresenceLinksError.empty());
   assert(unlink(linksPath.c_str()) == 0);
-  model.SelectPresenceContacts(1);
+  model.SelectPresenceContacts();
   assert(model.m_PresenceLinksError.empty());
   assert(model.m_PresenceContacts.at(whatsapp).size() == 3);
-  model.SelectPresenceContacts(0);
+  UiConfig::SetNum("presence_poll_count", 0);
+  model.SelectPresenceContacts();
   assert(model.m_PresenceContacts.empty());
   Status::Clear(telegram, Status::FlagOnline); Status::Clear(whatsapp, Status::FlagOnline);
   UiConfig::SetNum("presence_poll_count", previousCount);
