@@ -79,13 +79,23 @@ class Window:
         self.height = height
         self.frames = []
         self.lines = {}
+        self.parts = {}
+        self.part_frames = []
 
     def keypad(self, _): pass
     def timeout(self, _): pass
     def getmaxyx(self): return self.height, self.width
-    def erase(self): self.lines = {}
-    def addstr(self, y, x, text, attribute): self.lines[y] = (text, attribute)
-    def refresh(self): self.frames.append(dict(self.lines))
+    def erase(self): self.lines, self.parts = {}, {}
+    def addstr(self, y, x, text, attribute):
+        # Segments drawn further along a row extend its text; parts keeps each one.
+        if x and y in self.lines:
+            self.lines[y] = (self.lines[y][0] + text, self.lines[y][1])
+        else:
+            self.lines[y] = (text, attribute)
+        self.parts.setdefault(y, []).append((text, attribute))
+    def refresh(self):
+        self.frames.append(dict(self.lines))
+        self.part_frames.append({y: list(parts) for y, parts in self.parts.items()})
     def get_wch(self):
         key = next(self.keys)
         if callable(key):
@@ -324,6 +334,48 @@ def layout_checks(args):
             header = [window.frames[0][y][0] for y in (0, 1, 2)]
             check(all('…' not in text for text in header[1:]) and (not skipped or 'skipped' in header[2]),
                   'History header is clipped at %d: %r' % (width, header))
+
+
+def picker_checks():
+    """Readable candidates with their service, likely names first, IDs only to disambiguate."""
+    def person(name, uid, service='WhatsApp', named=True):
+        item = dict(key=(service + 'Md_pick', uid), service=service, name=name, identifier=uid,
+                    phone='', named=named, record=None, hidden=False)
+        return dict(name=name, key=(item['key'],), members=[item], manual=False)
+    source = person('Alex Example', '1001', 'Telegram')
+    people = [person(*values) for values in (
+        ('Bob Other', '900000000001@lid'), ('Harper F.', '900000000002@lid'), ('Harper F.', '900000000003@lid'),
+        ('Zed Alex Example Jr', '900000000004@lid'), ('Alex E.', '900000000005@lid'),
+        ('Alex Example', '900000000006@lid'), ('Al', '900000000007@lid'), ('+15550100077', '15550100077', 'WhatsApp', False))]
+    window = Window(['\x1b'], 100, 30)
+    app.pick_person_link(window, source, people)
+    frame, parts = window.frames[0], window.part_frames[0]
+    rows = [frame[y][0] for y in range(4, 4 + len(people))]
+    check([row.split(' · ', 1)[1].split('  ')[0] for row in rows] ==
+          ['Alex Example', 'Alex E.', 'Zed Alex Example Jr', '+15550100077', 'Al', 'Bob Other', 'Harper F.', 'Harper F.'],
+          'Picker does not rank exact, prefix and substring name matches first: %r' % rows)
+    check(all(row[2:].startswith('WhatsApp · ') for row in rows), 'Picker rows lack the service')
+    check(rows[0].startswith('› '), 'Picker selection is not marked')
+    check('Link Alex Example (Telegram)' in frame[0][0] and 'on WhatsApp' in frame[1][0], 'Picker heading is vague')
+    for y in range(4, 4 + len(people)):
+        segments = parts[y]
+        harper = 'Harper F.' in segments[0][0]
+        check(('@lid' in ''.join(text for text, _ in segments)) == harper,
+              'Raw IDs are shown when not needed, or hidden when names collide: %r' % segments)
+        if harper:
+            check(segments[-1][1] & curses.A_DIM and '@lid' in segments[-1][0], 'Disambiguating ID is not dimmed')
+    # Typed text ranks names starting with it first, and IDs still match.
+    window = Window(list('har') + ['\x1b'], 100, 30)
+    app.pick_person_link(window, source, people)
+    check('Harper F.' in window.frames[3][4][0] and 'Harper F.' in window.frames[3][5][0], 'Typed prefix is not ranked first')
+    window = Window(list('900000000005') + ['\n'], 100, 30)
+    check(app.pick_person_link(window, source, people)['name'] == 'Alex E.', 'Picker cannot find a candidate by ID')
+    check(app.name_rank(['Dana P.'], ['Dana Placeholder']) == 1 and app.name_rank(['Al'], ['Alex']) == 3,
+          'Name ranking treats punctuation or very short names wrongly')
+    for width in (26, 40, 60):
+        window = Window(['\x1b'], width, 20)
+        app.pick_person_link(window, source, people)
+        check(all(app.text_cells(text) <= width - 1 for text, _ in window.frames[0].values()), 'Picker overflows at %d' % width)
 
 
 def terminal_check(args, width, interrupt=False, linking=False, history_query='jamie'):
@@ -827,6 +879,7 @@ with tempfile.TemporaryDirectory(prefix='nchat-current-ui-') as temporary:
     check(action in notes[6] and action not in notes[7], 'An action note never expires by itself')
     help_checks(args, people, alex_person)
     layout_checks(args)
+    picker_checks()
     # Idle ticks inspect metadata but do not reparse unchanged history.
     window = Window([curses.KEY_RESIZE, curses.KEY_RESIZE, 'q'], 120)
     with patch.object(app, 'current_people', return_value=people) as reloads, \

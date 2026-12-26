@@ -1410,50 +1410,97 @@ def browse_person(win, args, person):
             scroll = max(0, len(intervals) - page)
 
 
+def name_key(value):
+    """Comparable name: case, width and punctuation folded ('Alex E.' → 'alex e')."""
+    return ' '.join(''.join(char if char.isalnum() else ' ' for char in search_text(value)).split())
+
+
+def name_rank(names, wanted):
+    """0 when a name equals a wanted name, 1 when one starts the other, 2 when
+    one contains the other (shorter side at least 3 characters), else 3."""
+    best = 3
+    for name in filter(None, map(name_key, names)):
+        for target in filter(None, map(name_key, wanted)):
+            short, long = sorted((name, target), key=len)
+            if name == target:
+                return 0
+            if len(short) >= 3 and long.startswith(short):
+                best = min(best, 1)
+            elif len(short) >= 3 and short in long:
+                best = min(best, 2)
+    return best
+
+
+def query_rank(names, query):
+    """0 when a name starts with the typed text, 1 when a word does, else 2."""
+    query = name_key(query)
+    if not query:
+        return 0
+    keys = [name_key(name) for name in names]
+    if any(key.startswith(query) for key in keys):
+        return 0
+    if any((' ' + key).find(' ' + query) >= 0 for key in keys):
+        return 1
+    return 2
+
+
 def pick_person_link(win, source, people):
     import curses
     services = {item['service'] for item in source['members']}
+    other = sorted({'Telegram', 'WhatsApp'} - services)
     candidates = []
     for person in people:
         if services.intersection(item['service'] for item in person['members']):
             continue
-        members = [item for item in person['members'] if item['service'] in {'Telegram', 'WhatsApp'} - services]
+        members = [item for item in person['members'] if item['service'] in other]
         if members:
             preferred = max(members, key=lambda item: (item['named'], len(item['name'].split()), len(item['name'])))
             candidates.append(dict(person, name=preferred['name'], members=members,
                                    key=tuple(item['key'] for item in members)))
-    names = {search_text(item['name']) for item in source['members']}
-    candidates.sort(key=lambda person: (not any(search_text(item['name']) in names
-                                               for item in person['members']), person['name'].casefold()))
+    wanted = [item['name'] for item in source['members'] if item.get('named', True)]
+    names_of = lambda person: [person['name']] + [item['name'] for item in person['members'] if item.get('named', True)]
+    suggested = {person['key']: name_rank(names_of(person), wanted) for person in candidates}
+    # Raw IDs only where two candidates would otherwise look the same.
+    seen_names = collections.Counter(name_key(person['name']) for person in candidates)
     query, selected, top = '', 0, 0
     while True:
         height, width = win.getmaxyx()
-        rows = current_rows(candidates, query, 'All')
+        rows = sorted(current_rows(candidates, query, 'All'),
+                      key=lambda person: (query_rank(names_of(person), query), suggested[person['key']],
+                                          person['name'].casefold(), person['key']))
         selected = min(selected, max(0, len(rows) - 1))
         page = max(1, height - 6)
         top = max(0, min(top, selected, max(0, len(rows) - page)))
         if selected >= top + page:
             top = selected - page + 1
         win.erase()
-        content = [(0, 'Link ' + source['name'], curses.A_BOLD),
-                   (1, 'Choose the same person on the other service', 0),
-                   (2, 'Search name/number  ' + query + '_', curses.A_REVERSE)]
+        content = [(0, [('Link ' + source['name'] + ' (' + ', '.join(sorted(services)) + ')', curses.A_BOLD)]),
+                   (1, [(first_fit(['Choose the same person on ' + ' or '.join(other) + ' · likely names first',
+                                    'Choose the same person on ' + ' or '.join(other)], width - 1), 0)]),
+                   (2, [('Search name/number  ' + query + '_', curses.A_REVERSE)])]
         for index, person in enumerate(rows[top:top + page], top):
             item = person['members'][0]
-            content.append((4 + index - top, person['name'] + ' · ' + item['identifier'],
-                            curses.A_REVERSE if index == selected else 0))
+            chosen = curses.A_REVERSE if index == selected else 0
+            segments = [(('› ' if chosen else '  ') + item['service'] + ' · ' + person['name'], chosen)]
+            if seen_names[name_key(person['name'])] > 1:
+                segments.append(('  ' + item['identifier'], chosen | curses.A_DIM))
+            content.append((4 + index - top, segments))
         if not rows:
-            content.append((4, 'No unpaired match. Esc cancels.', 0))
+            content.append((4, [('No unpaired match. Esc cancels.', 0)]))
         footer = footer_lines([('↑↓ Choose', 1), ('Enter Link', 1), ('Type to search', 2),
                                ('F1 Help', 0), ('Esc Back', 0)], width - 1)
-        content.extend((height - len(footer) + offset, text.lstrip(), 0)
+        content.extend((height - len(footer) + offset, [(text.lstrip(), 0)])
                        for offset, text in enumerate(footer))
-        for y, text, attribute in content:
-            if 0 <= y < height and width > 1:
-                try:
-                    win.addstr(y, 0, fit_screen(text, width - 1), attribute)
-                except curses.error:
-                    pass
+        for y, segments in content:
+            x = 0
+            for text, attribute in segments:
+                text = fit_screen(text, width - 1 - x)
+                if 0 <= y < height and text:
+                    try:
+                        win.addstr(y, x, text, attribute)
+                    except curses.error:
+                        pass
+                x += text_cells(text)
         tiny = height < 8 or width < 26
         if tiny:
             win.erase()
