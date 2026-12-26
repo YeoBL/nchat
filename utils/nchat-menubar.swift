@@ -457,11 +457,23 @@ final class Reader {
     }
 }
 
+// First tooltip line: what the icon's colour means (see unreadStatusColour).
+func colourLegend(_ state: Snapshot) -> String? {
+    guard unreadStatusColour(state) != nil else { return nil }
+    if state.hasFavouriteUnread { return "Amber · a favourite chat has unread messages" }
+    switch state.unreadServices {
+    case ["WhatsApp"]: return "Green · unread messages from WhatsApp"
+    case ["Telegram"]: return "Blue · unread messages from Telegram"
+    default: return "Purple · unread messages from WhatsApp and Telegram"
+    }
+}
+
 func menuLines(_ snapshot: Snapshot) -> [String] {
     if snapshot.syncOffline { return ["nchat is not running — unread count may be out of date", "Start nchat to resume syncing."] }
     if let error = snapshot.error { return ["Cache unavailable — retrying", error] }
     if snapshot.chats.isEmpty { return ["No unread messages"] }
-    return snapshot.chats.map {
+    let pinned = snapshot.chats.filter { $0.isFavourite == true } + snapshot.chats.filter { $0.isFavourite != true }
+    return [colourLegend(snapshot)].compactMap { $0 } + pinned.map {
         // Control characters in a chat name must not create fake menu rows.
         let name = $0.name.components(separatedBy: .controlCharacters).joined(separator: " ")
         let favourite = $0.isFavourite == true ? " · Favourite" : ""
@@ -1086,7 +1098,15 @@ final class UnreadPopoverController: NSViewController, NSTextViewDelegate {
         for dismissal in dismissals where dismissal.expires > Date() {
             y = drawDismissal(dismissal, y: y)
         }
-        for chat in state.chats {
+        // Favourites are pinned in their own group; newest first within each.
+        let favourites = state.chats.filter { $0.isFavourite == true }
+        let ordered = favourites + state.chats.filter { $0.isFavourite != true }
+        for (index, chat) in ordered.enumerated() {
+            if !favourites.isEmpty && (index == 0 || index == favourites.count) {
+                y += label(index == 0 ? "★ Favourites" : "Other chats", x: 20, y: y + 6, width: width - 40,
+                           size: 11, bold: true, secondary: true) + 10
+            }
+            let isFavourite = chat.isFavourite == true
             let button = ChatButton(frame: NSRect(x: 8, y: y, width: width - 16, height: 62))
             button.title = ""
             button.isBordered = false
@@ -1095,13 +1115,21 @@ final class UnreadPopoverController: NSViewController, NSTextViewDelegate {
             button.action = #selector(toggle(_:))
             let isExpanded = expanded.contains(chat.key)
             button.expandedHighlight = isExpanded
-            button.setAccessibilityLabel("\(clean(chat.name)), \(chat.count) unread messages, \(chat.service), \(isExpanded ? "expanded" : "collapsed")")
+            button.setAccessibilityLabel("\(clean(chat.name)), \(isFavourite ? "Favourite, " : "")\(chat.count) unread messages, \(chat.service), \(isExpanded ? "expanded" : "collapsed")")
             button.toolTip = "\(isExpanded ? "Collapse" : "Expand") unread messages"
             let icon = NSImageView(frame: NSRect(x: 10, y: 17, width: 28, height: 28))
             icon.image = serviceIcon(chat.service)
             icon.imageScaling = .scaleProportionallyUpOrDown
             button.addSubview(icon)
-            label(clean(chat.name), x: 50, y: 11, width: width - 155, size: 14, bold: true, parent: button)
+            let nameFont = NSFont.systemFont(ofSize: 14, weight: .semibold)
+            let nameWidth = isFavourite ? min(width - 175, ceil((clean(chat.name) as NSString).size(withAttributes: [.font: nameFont]).width) + 4) : width - 155
+            label(clean(chat.name), x: 50, y: 11, width: nameWidth, size: 14, bold: true, parent: button)
+            if isFavourite {
+                let star = NSImageView(frame: NSRect(x: 50 + nameWidth + 3, y: 14, width: 13, height: 13))
+                star.image = NSImage(systemSymbolName: "star.fill", accessibilityDescription: nil)
+                star.contentTintColor = .systemOrange // The amber menu-bar colour.
+                button.addSubview(star)
+            }
             label("\(chat.count) unread · \(chat.service)", x: 50, y: 32, width: width - 135, size: 12, secondary: true, parent: button)
             let age = max(0, Int(Date().timeIntervalSince(messageDate(chat.latest))))
             let ageText = age < 60 ? "now" : age < 3600 ? "\(age / 60)m" : age < 86400 ? "\(age / 3600)h" : "\(age / 86400)d"
@@ -2330,6 +2358,15 @@ func selfTest() throws {
     expect(unreadStatusColour(Snapshot(chats: [wa, tg], syncOffline: true)) == nil)
     expect(unreadStatusColour(Snapshot(chats: [wa], error: "busy")) == nil)
     expect(unreadStatusImage(Snapshot(chats: [tg]))?.isTemplate == false)
+    expect(menuLines(Snapshot(chats: [wa])).first == "Green · unread messages from WhatsApp")
+    expect(menuLines(Snapshot(chats: [tg])).first == "Blue · unread messages from Telegram")
+    expect(menuLines(Snapshot(chats: [wa, tg])).first == "Purple · unread messages from WhatsApp and Telegram")
+    expect(menuLines(Snapshot(chats: [tg, favouriteWa])) == ["Amber · a favourite chat has unread messages",
+        "1 · W — WhatsApp · Favourite", "2 · T — Telegram"]) // Favourites listed first, as in the popover.
+    expect(menuLines(Snapshot(chats: [wa, tg], syncOffline: true)).first == "nchat is not running — unread count may be out of date")
+    expect(menuLines(Snapshot(chats: [wa], error: "busy")).first == "Cache unavailable — retrying")
+    expect(menuLines(Snapshot(chats: [readTg])) == ["0 · R — Telegram"]) // No colour, no legend.
+    print("PASS: status tooltip's first line names the colour meaning (amber, green, blue, purple); per-chat lines follow, favourites first")
     print("PASS: menu-bar icon is green for WhatsApp-only, blue for Telegram-only, purple for both; favourites stay amber; empty/offline/error stay plain")
     try expect(dismissReader.preview(selected).isEmpty)
     try expect(Data(contentsOf: URL(fileURLWithPath: path)) == cacheBeforeClear)
@@ -2609,6 +2646,50 @@ func selfTest() throws {
     controller.state = fixture
     controller.rebuild()
     print("PASS: collapsed rows offer only Dismiss (receipt-free, also offline), which hits the correct chat; duplicate actions disabled while pending")
+    do {
+        func rows(_ ui: UnreadPopoverController) -> [ChatButton] {
+            ui.document.subviews.compactMap { $0 as? ChatButton }.filter { $0.action == #selector(UnreadPopoverController.toggle(_:)) }
+        }
+        func headings(_ ui: UnreadPopoverController) -> [String] {
+            ui.document.subviews.compactMap { ($0 as? NSTextField)?.stringValue }.filter { ["★ Favourites", "Other chats"].contains($0) }
+        }
+        let ui = UnreadPopoverController()
+        var pinned = demoSnapshot()
+        pinned.chats[2].isFavourite = true // Sam (older) and Alex (oldest) are favourites.
+        pinned.chats[3].isFavourite = true
+        ui.state = pinned
+        ui.rebuild()
+        assert(rows(ui).map { $0.chat!.id } == ["sam", "alex", "family", "study"])
+        assert(headings(ui) == ["★ Favourites", "Other chats"])
+        let favouriteHeading = ui.document.subviews.compactMap { $0 as? NSTextField }.first { $0.stringValue == "★ Favourites" }!
+        let otherHeading = ui.document.subviews.compactMap { $0 as? NSTextField }.first { $0.stringValue == "Other chats" }!
+        assert(favouriteHeading.frame.maxY <= rows(ui)[0].frame.minY && rows(ui)[1].frame.maxY < otherHeading.frame.minY &&
+               otherHeading.frame.maxY <= rows(ui)[2].frame.minY)
+        for row in rows(ui) {
+            let favourite = row.chat!.isFavourite == true
+            let stars = row.subviews.compactMap { $0 as? NSImageView }.filter { $0.contentTintColor == .systemOrange }
+            assert(stars.count == (favourite ? 1 : 0))
+            assert(row.accessibilityLabel()!.contains("Favourite") == favourite)
+            if let star = stars.first {
+                let name = row.subviews.compactMap { $0 as? NSTextField }.first!
+                assert(star.frame.minX >= name.frame.maxX && star.frame.maxX < row.bounds.width - 100) // Beside the name, clear of the age.
+            }
+        }
+        pinned.chats = pinned.chats.map { var chat = $0; chat.isFavourite = true; return chat }
+        ui.state = pinned; ui.rebuild()
+        assert(headings(ui) == ["★ Favourites"] && rows(ui).map { $0.chat!.id } == ["family", "study", "sam", "alex"])
+        ui.state = demoSnapshot(); ui.rebuild()
+        assert(headings(ui).isEmpty && rows(ui).map { $0.chat!.id } == ["family", "study", "sam", "alex"])
+        var long = demoSnapshot()
+        long.chats[0] = UnreadChat(id: "long", name: String(repeating: "Very long favourite name ", count: 4), service: "WhatsApp",
+                                   count: 1, latest: long.chats[0].latest, cachePath: "demo-wa", isFavourite: true)
+        ui.state = long; ui.rebuild()
+        let longRow = rows(ui)[0]
+        let longStar = longRow.subviews.compactMap { $0 as? NSImageView }.first { $0.contentTintColor == .systemOrange }!
+        let ageLabel = longRow.subviews.compactMap { $0 as? NSTextField }.first { $0.frame.minX > 300 }!
+        assert(longStar.frame.maxX < ageLabel.frame.minX) // Truncated name keeps its star visible.
+    }
+    print("PASS: favourites pinned under \"★ Favourites\" then \"Other chats\", newest first in each; headings omitted when empty or when there are no favourites; ★ beside the name and \"Favourite\" in the VoiceOver label")
     var closed = false
     controller.onClose = { closed = true }
     controller.cancelOperation(nil)
@@ -3220,6 +3301,10 @@ func renderUITests(_ directory: String) throws {
     controller.didDismiss(UnreadChat(id: "priya", name: "Priya", service: "WhatsApp", count: 1, latest: 1, cachePath: "demo-wa"), entries: ["priya\n1"])
     try save("19-dismiss-undo")
     controller.dismissals.removeAll()
+    var pinned = demoSnapshot()
+    pinned.chats[2].isFavourite = true
+    controller.state = pinned
+    try save("20-favourites-pinned")
     print("Rendered actual native views: \(directory)")
 }
 
