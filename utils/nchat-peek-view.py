@@ -702,6 +702,7 @@ def viewer(win, title, messages, sizes, back='Back'):
     lines, images = layout(messages, sizes, cols, rows, cell_ratio())
     top = max(0, len(lines) - max(1, rows-2))
     mode = 'read'  # or 'help' or 'find'
+    help_top = 0
     matches, marks, current = [], {}, None
     query, entered, note = '', '', ''
     dirty, shown, pending = True, False, []
@@ -760,9 +761,14 @@ def viewer(win, title, messages, sizes, back='Back'):
             if small:
                 put(win, 0, 'Enlarge terminal · Esc ' + back, curses.A_REVERSE)
             elif mode == 'help':
-                for y, line in enumerate(help_lines(cols, back)[:rows-1]):
+                guide = help_lines(cols, back)
+                help_page = rows - 1
+                help_top = max(0, min(help_top, len(guide) - help_page))
+                for y, line in enumerate(guide[help_top:help_top + help_page]):
                     put(win, y, line, curses.A_BOLD if line.startswith('nchat-peek keys') else 0)
-                put(win, rows-1, 'Esc/q/F1/? Close help', curses.A_REVERSE)
+                more = ('↑' if help_top > 0 else '') + ('↓' if help_top + help_page < len(guide) else '')
+                hint = '↑↓/PgUp/PgDn · More ' + more + ' · Esc Close' if more else 'Esc/q/F1/? Close help'
+                put(win, rows-1, hint, curses.A_REVERSE)
             else:
                 put(win, 0, title_text(*title, cols, position_text(lines, top, page, len(messages))),
                     curses.A_REVERSE)
@@ -824,16 +830,21 @@ def viewer(win, title, messages, sizes, back='Back'):
             if match_in_view and current < len(matches) and not top <= matches[current] < top + new_page:
                 top = match_top(lines, messages, matches[current], new_page)
             continue
-        if key_action(key) == 'quit':
+        action = key_action(key)
+        if action == 'quit':
             raise KeyboardInterrupt
         if small:
             # Only resizing or leaving work until the terminal is big enough.
-            if key_action(key) == 'back':
+            if action == 'back':
                 return
             continue
         if mode == 'help':
-            if key in HELP_KEYS_TOGGLE + ('q', '\x1b'):
+            if key in HELP_KEYS_TOGGLE or action == 'back':
                 mode = 'read'
+            elif action in ('up', 'down'):
+                help_top += 1 if action == 'down' else -1
+            elif action in ('page-up', 'page-down'):
+                help_top += rows - 1 if action == 'page-down' else 1 - rows
             continue
         if mode == 'find':
             entered, done = edit_prompt(entered, key)
@@ -856,9 +867,8 @@ def viewer(win, title, messages, sizes, back='Back'):
             note = match_note(current, len(matches))
             continue
         note = ''
-        action = key_action(key)
         if key in HELP_KEYS_TOGGLE:
-            mode = 'help'
+            mode, help_top = 'help', 0
             continue
         if action == 'back':
             # Requests already queued stay with nchat, which finishes them in
@@ -1484,6 +1494,18 @@ def resize_self_test():
     assert 'Match 2/2' in window.frames[-1][9], window.frames[-1]
 
 
+def help_scroll_self_test():
+    window = ViewerTestWindow(['?', curses.KEY_DOWN, curses.KEY_UP,
+                               curses.KEY_NPAGE, curses.KEY_PPAGE, 'q', 'q'], 24, 40)
+    window.run([dict(text='Synthetic transcript')])
+    initial, down, up, page_down, page_up, closed = window.frames[1:]
+    assert 'More ↓' in initial[23] and 'Esc Close' in initial[23], initial
+    assert down[0] != initial[0] and up == initial, (down, up)
+    assert 'More ↑' in page_down[23] and page_up == initial, (page_down, page_up)
+    assert {'Ctrl-C', '    Back to the chat list'} <= set(page_down.values()), page_down
+    assert 'Synthetic transcript' in closed.values(), closed
+
+
 def hang_up_self_test(root):
     import pty
     import select
@@ -1697,6 +1719,7 @@ def self_test():
     reading_self_test()
     search_self_test()
     resize_self_test()
+    help_scroll_self_test()
     print('nchat-peek self-test passed (synthetic data only; view-once cached/uncached/legacy previews and downloads hidden)')
 
 
