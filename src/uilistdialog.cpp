@@ -107,7 +107,7 @@ void UiListDialog::KeyHandler(wint_t p_Key)
     m_Result = false;
     m_Running = false;
   }
-  else if ((p_Key == keyRight) || (p_Key == keyOk))
+  else if (((p_Key == keyRight) && RightSelects()) || (p_Key == keyOk))
   {
     OnSelect();
   }

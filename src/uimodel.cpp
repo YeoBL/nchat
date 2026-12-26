@@ -5742,19 +5742,26 @@ void UiModel::KeyHandler(wint_t p_Key)
 void UiModel::OnKeyCommandPalette()
 {
   bool selectActive = false;
+  bool editActive = false;
   bool readReceipts = true;
+  bool draftEmpty = true;
+  std::string chatName;
   {
     std::unique_lock<owned_mutex> lock(m_ModelMutex);
     GetImpl().AnyUserKeyInput();
-    selectActive = GetImpl().GetSelectMessageActive() && !GetImpl().GetEditMessageActive();
+    editActive = GetImpl().GetEditMessageActive();
+    selectActive = GetImpl().GetSelectMessageActive() && !editActive;
     readReceipts = GetImpl().m_ReadReceipts;
+    const auto& chat = GetImpl().m_CurrentChat;
+    draftEmpty = GetImpl().m_EntryStr[chat.first][chat.second].empty();
+    chatName = GetImpl().GetContactListName(chat.first, chat.second, true /*p_AllowId*/, true /*p_AllowAlias*/);
   }
 
   // Open modal dialog without model mutex held
   std::string action;
   {
     UiDialogParams params(this, "Commands and keys: type to search, Enter runs", 0.8, 0.8);
-    UiCommandPalette dialog(params, selectActive, readReceipts);
+    UiCommandPalette dialog(params, selectActive, readReceipts, editActive);
     if (dialog.Run())
     {
       action = dialog.GetSelectedAction();
@@ -5767,6 +5774,34 @@ void UiModel::OnKeyCommandPalette()
   }
 
   if (action.empty()) return;
+
+  // Sending, deleting and quitting from the palette always ask first, so a
+  // stray Enter can never send a draft. Deletion already asks when
+  // confirm_deletion is on; don't ask twice.
+  static const bool confirmDeletion = UiConfig::GetBool("confirm_deletion");
+  if (UiCommandNeedsConfirm(action))
+  {
+    std::string question;
+    if (action == "send_msg")
+    {
+      if (!draftEmpty)
+      {
+        question = editActive ? "Save this edit?" :
+          (selectActive ? "Send this reply to " : "Send this message to ") + chatName + "?";
+      }
+    }
+    else if (action == "quit")
+    {
+      // While syncing, quitting already asks.
+      if (!(Status::Get(Status::FlagSyncing) & Status::FlagSyncing)) question = "Quit nchat?";
+    }
+    else if (!confirmDeletion)
+    {
+      question = (action == "delete_msg") ? "Delete the selected message?" : "Delete or leave this chat?";
+    }
+
+    if (!question.empty() && !MessageDialog("Confirmation", question, 0.5, 5)) return;
+  }
 
   if (action == "toggle_top")
   {

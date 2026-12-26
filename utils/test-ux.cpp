@@ -353,14 +353,51 @@ void TestReadReceiptsMode(UiModel& model, FakeProtocol& protocol)
   assert(impl.GetModeTag().empty());
 }
 
-void TestCommandPalette(UiModel& model)
+void TestCommandPalette(UiModel& model, FakeProtocol& protocol)
 {
   auto& impl = model.GetImpl();
-  // Every command names a real key.conf action (or a palette-only one).
+  // Every command names a real key.conf action (or a palette-only one), and
+  // has a default key, so none is silently left out of the list.
   for (const auto& command : UiCommands())
   {
-    assert(command.action == "select_message" || !UiKeyConfig::GetStr(command.action).empty());
+    if ((command.action == "select_message") || (command.action == "toggle_top")) continue;
+    assert(!UiKeyConfig::GetStr(command.action).empty());
+    assert(!UiKeyConfig::GetKeyDisplay(command.action).empty());
   }
+
+  // Titles follow the mode, so the palette says what Enter will do.
+  const UiCommand send = UiCommands().front();
+  assert(send.action == "send_msg");
+  assert(UiCommandTitle(send, false, false) == "Send message");
+  assert(UiCommandTitle(send, true, false) == "Reply to selected message");
+  assert(UiCommandTitle(send, false, true) == "Save edit");
+  assert(UiCommandNeedsConfirm("send_msg") && UiCommandNeedsConfirm("quit"));
+  assert(!UiCommandNeedsConfirm("goto_chat"));
+
+  // F1 then Enter, or F1 then Right, never runs anything: the first row is a
+  // hint. The draft stays and nothing is sent.
+  Type(model, L"keep me");
+  const int sends = protocol.Count(SendMessageRequestType);
+  RawKey("Type to search", UiKeyConfig::GetKey("ok"));
+  RawKey("", UiKeyConfig::GetKey("right"));
+  RawKey("", UiKeyConfig::GetKey("escape"));
+  model.KeyHandler(UiKeyConfig::GetKey("command_palette"));
+  assert(input.empty());
+  assert(Entry(model) == L"keep me");
+  assert(protocol.Count(SendMessageRequestType) == sends);
+
+  // Choosing Send asks first; saying no keeps the draft.
+  RawKey("Commands and keys", 0);
+  for (const char c : std::string("send message")) RawKey("", (wint_t)c);
+  RawKey("Send message", UiKeyConfig::GetKey("ok"));
+  RawKey("Send this message to Test alpha?", UiKeyConfig::GetKey("escape"));
+  model.KeyHandler(UiKeyConfig::GetKey("command_palette"));
+  assert(input.empty());
+  assert(Entry(model) == L"keep me");
+  assert(protocol.Count(SendMessageRequestType) == sends);
+  model.KeyHandler(UiKeyConfig::GetKey("cancel"));
+  model.KeyHandler(UiKeyConfig::GetKey("cancel"));
+  model.KeyHandler(UiKeyConfig::GetKey("cancel"));
 
   // Searching by a synonym finds the command and shows its live key.
   RawKey("Commands and keys", 0);
@@ -381,6 +418,8 @@ void TestCommandPalette(UiModel& model)
   // Message commands say they need a selection until one exists.
   RawKey("Commands and keys", 0);
   for (const char c : std::string("react")) RawKey("", (wint_t)c);
+  // Enter on it keeps the palette open instead of closing and doing nothing.
+  RawKey("(select a message first)", UiKeyConfig::GetKey("ok"));
   RawKey("(select a message first)", UiKeyConfig::GetKey("escape"));
   model.KeyHandler(UiKeyConfig::GetKey("command_palette"));
   assert(input.empty());
@@ -605,7 +644,7 @@ int main()
     TestLineNavigation(model);
     TestModeIndicator(model);
     TestReadReceiptsMode(model, *protocol);
-    TestCommandPalette(model);
+    TestCommandPalette(model, *protocol);
     TestChatList(model);
     model.Cleanup();
   }
