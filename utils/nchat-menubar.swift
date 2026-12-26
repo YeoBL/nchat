@@ -597,10 +597,6 @@ final class ConfirmButton: NSButton {
     }
 }
 
-// The bridge accepts at most 100 IDs per request; above that the widget
-// refuses rather than marking a partial or batched set.
-let markReadLimit = 100
-let markReadLimitText = "More than 100 unread messages. Open the chat in nchat and press F8 to mark loaded messages read."
 let markReadOfflineText = "Start nchat to mark messages as read"
 let markReadAcceptedText = "Read request accepted · waiting for nchat to update"
 let markReadUnknownText = "Read status not confirmed. Check the app before retrying."
@@ -1411,6 +1407,9 @@ final class UnreadPopoverController: NSViewController, NSTextViewDelegate {
         if frozen.service == "Telegram" {
             y += label("Telegram may also mark older messages read.", x: 60, y: y, width: width - 86, size: 11, secondary: true, lines: 0) + 4
         }
+        if frozen.messageIDs.count > WidgetReplyBridge.markReadBatchSize {
+            y += label("Sent in batches of 100.", x: 60, y: y, width: width - 86, size: 11, secondary: true, lines: 0) + 4
+        }
         y += 6
         let cancel = ConfirmButton(title: "Cancel", target: self, action: #selector(cancelMarkRead(_:)))
         let confirm = ConfirmButton(title: "Mark as read", target: self, action: #selector(confirmMarkRead(_:)))
@@ -1445,7 +1444,6 @@ final class UnreadPopoverController: NSViewController, NSTextViewDelegate {
         readStatuses[key] = nil
         readAccepted.remove(key)
         if state.syncOffline { readStatuses[key] = markReadOfflineText }
-        else if current.messageIDs.count > markReadLimit { readStatuses[key] = markReadLimitText }
         else { confirmingRead[key] = current; focusConfirmKey = key }
         if let refusal = readStatuses[key] { onAnnounce(refusal) }
         rebuild()
@@ -1464,7 +1462,6 @@ final class UnreadPopoverController: NSViewController, NSTextViewDelegate {
 
     func requestMarkRead(_ chat: UnreadChat) {
         guard !markingRead.contains(chat.key) else { return }
-        guard chat.messageIDs.count <= markReadLimit else { completeMarkRead(chat, outcome: .failed(markReadLimitText)); return }
         readStatuses[chat.key] = nil
         readAccepted.remove(chat.key)
         markingRead.insert(chat.key)
@@ -1586,7 +1583,7 @@ final class UnreadPopoverController: NSViewController, NSTextViewDelegate {
         case (.sendAndMarkRead, nil): afterSend[chat.key] = .note("Not marked as read: this chat is no longer in the unread list.")
         case (.sendAndDismiss, nil): afterSend[chat.key] = .note("Nothing dismissed: this chat is no longer in the unread list.")
         case (.sendAndMarkRead, let target?):
-            afterSend[chat.key] = target.messageIDs.count > markReadLimit ? .note("Not marked as read: " + markReadLimitText) : .markRead(target)
+            afterSend[chat.key] = .markRead(target)
         case (.sendAndDismiss, let target?): afterSend[chat.key] = .dismiss(target)
         }
         sending.insert(chat.key)
@@ -1955,10 +1952,6 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             content.completeMarkRead(chat, outcome: .failed("Demo only — no read receipts sent."))
             return
         }
-        guard chat.messageIDs.count <= markReadLimit else {
-            content.completeMarkRead(chat, outcome: .failed(markReadLimitText))
-            return
-        }
         let transport = markReadTransport
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let outcome = transport(chat)
@@ -2245,27 +2238,31 @@ func testMarkReadConfirmation() {
             ui.completeMarkRead(grown, outcome: outcome)
             assert(labels().contains(text) && !text.contains("Draft"))
         }
-        // More than 100: refuse without sending anything.
-        let large = UnreadChat(id: chat.id, name: chat.name, service: service, count: 101, latest: 1,
-            cachePath: chat.cachePath, messageIDs: (0...100).map { "id\($0)" })
+        assert(!labels().contains("Sent in batches of 100.")) // 3 IDs: one request, no batch note.
+        // More than 100: the whole frozen set goes to the bridge, which batches it.
+        let large = UnreadChat(id: chat.id, name: chat.name, service: service, count: 250, latest: 1,
+            cachePath: chat.cachePath, messageIDs: (0..<250).map { "id\($0)" })
         ui.state = Snapshot(chats: [large]); ui.rebuild()
         markButton()!.performClick(nil)
-        assert(ui.confirmingRead.isEmpty && requests.count == 1 && labels().contains(markReadLimitText))
-        ui.requestMarkRead(large)
-        assert(requests.count == 1 && ui.readStatuses[chat.key] == markReadLimitText)
+        assert(markButton()!.title == "Mark 250 as read…" && labels().contains("Sent in batches of 100."))
+        assert(labels().contains("Mark 250 messages in Synthetic chat on \(service) as read? This sends read receipts, even with receipts off in nchat."))
+        buttons(ConfirmButton.self).first { $0.title == "Mark as read" }!.performClick(nil)
+        assert(requests.count == 2 && requests[1] == large.messageIDs)
+        ui.completeMarkRead(large, outcome: .failed(WidgetReplyBridge.markReadPartialFailure))
+        assert(labels().contains(WidgetReplyBridge.markReadPartialFailure))
         // Offline: disabled with its reason; Dismiss stays available.
         ui.readStatuses.removeAll()
         ui.state = Snapshot(chats: [chat], syncOffline: true); ui.rebuild()
         assert(!markButton()!.isEnabled && markButton()!.toolTip == markReadOfflineText && labels().contains(markReadOfflineText))
         assert(buttons(ChatActionButton.self).first { $0.title == "Dismiss" }!.isEnabled)
         ui.beginMarkRead(markButton()!)
-        assert(ui.confirmingRead.isEmpty && requests.count == 1)
+        assert(ui.confirmingRead.isEmpty && requests.count == 2)
         // Going offline while the prompt is open still refuses to send.
         ui.state = Snapshot(chats: [chat]); ui.rebuild()
         markButton()!.performClick(nil)
         ui.state = Snapshot(chats: [chat], syncOffline: true); ui.rebuild()
         ui.confirmMarkRead(buttons(ConfirmButton.self).first { $0.title == "Mark as read" }!)
-        assert(requests.count == 1 && ui.readStatuses[chat.key] == markReadOfflineText)
+        assert(requests.count == 2 && ui.readStatuses[chat.key] == markReadOfflineText)
         window.contentView = nil
     }
     window.close()
@@ -2308,7 +2305,7 @@ func testMarkReadConfirmation() {
         assert(spoken == [markReadOfflineText])
     }
     print("PASS: VoiceOver announcements for send, send-and-read, mark-read, dismiss, undo and refusal results")
-    print("PASS: Mark N as read… only inside an expanded chat, opposite Message…; inline confirmation (Telegram note, Cancel default, Return/Esc cancel, typing safe), frozen IDs, no double submission, >100 refused, offline disabled, accepted/failed read-specific texts")
+    print("PASS: Mark N as read… only inside an expanded chat, opposite Message…; inline confirmation (Telegram note, batch note over 100, Cancel default, Return/Esc cancel, typing safe), frozen IDs, no double submission, 250-ID sets submitted whole, offline disabled, accepted/failed/partial read-specific texts")
 }
 
 func selfTest() throws {
@@ -2465,7 +2462,7 @@ func selfTest() throws {
     try expect(reopened.preview(selected).map { $0.id } == ["same-time-new"])
     sql("DELETE FROM messages WHERE id='same-time-new';")
     try FileManager.default.removeItem(at: root.appendingPathComponent("widget-dismissed.json"))
-    print("PASS: Clear persists exact displayed IDs, keeps new arrivals (including equal timestamps), and never changes cache/read flags")
+    print("PASS: Dismiss persists exact displayed IDs, keeps new arrivals (including equal timestamps), and never changes cache/read flags")
     do {
         let history = root.appendingPathComponent("history").path
         let undoReader = Reader(root: history, checkBackend: false)
@@ -3123,12 +3120,17 @@ func selfTest() throws {
     assert(readTargets == [chat.key, chat.key] &&
            controller.sendStatuses[chat.key] == "Submitted to Telegram. \(markReadAcceptedText).")
     var crowded = fixture
-    crowded.chats[1].messageIDs = (0...100).map { "crowded-\($0)" }
+    crowded.chats[1].messageIDs = (0..<250).map { "crowded-\($0)" }
+    var crowdedIDs: [String] = []
+    controller.onMarkRead = { readTargets.append($0.key); crowdedIDs = $0.messageIDs }
     controller.state = crowded
     keyboardDraft()
     assert(key([.command, .control]) && keyboardSends == 7)
     controller.completeReply(chat, text: "Keyboard draft 🐢", outcome: .accepted)
-    assert(readTargets.count == 2 && controller.sendStatuses[chat.key] == "Submitted to Telegram. Not marked as read: " + markReadLimitText)
+    assert(readTargets.count == 3 && crowdedIDs == crowded.chats[1].messageIDs) // Over 100 still marks, in batches.
+    controller.completeMarkRead(chat, outcome: .failed(WidgetReplyBridge.markReadPartialFailure))
+    assert(controller.sendStatuses[chat.key] == "Submitted to Telegram. Not marked as read: " + WidgetReplyBridge.markReadPartialFailure)
+    controller.onMarkRead = { readTargets.append($0.key) }
     // ⌥⌘Return: send, then locally dismiss the send-time snapshot, never mark read.
     var dismissTargets: [[String]] = []
     controller.onClear = { dismissTargets.append($0.messageIDs) }
@@ -3150,7 +3152,7 @@ func selfTest() throws {
     assert(key([.command, .option]) && keyboardSends == 10)
     controller.state = arrived
     controller.completeReply(chat, text: "Keyboard draft 🐢", outcome: .accepted)
-    assert(dismissTargets == [fixture.chats[1].messageIDs] && readTargets.count == 2) // Send-time IDs; no receipts.
+    assert(dismissTargets == [fixture.chats[1].messageIDs] && readTargets.count == 3) // Send-time IDs; no receipts.
     assert(controller.sendStatuses[chat.key] == "Submitted to Telegram. Dismissed from the widget.")
     controller.state = Snapshot()
     keyboardDraft()
@@ -3171,7 +3173,7 @@ func selfTest() throws {
     keyboardWindow.contentView = nil
     keyboardWindow.close()
     print("PASS: native-window ⌘Enter sends only; ⌃⌘Enter marks original chat only after accepted send; failures, ambiguity, repeats and busy state never mark/read or resend")
-    print("PASS: ⌃⌘Enter sends only (with a note) for unlisted/resumed chats and over-100 chats; send and read outcomes are reported separately without suggesting a resend")
+    print("PASS: ⌃⌘Enter sends only (with a note) for unlisted/resumed chats, marks over-100 chats through batching; send and read (including partial) outcomes are reported separately without suggesting a resend")
     for service in ["WhatsApp", "Telegram"] {
         let pipeline = MenuBar(root: root.appendingPathComponent("history").path, diagnosticPath: root.appendingPathComponent("test-state").path)
         let ui = pipeline.content
@@ -3256,10 +3258,44 @@ func selfTest() throws {
         let deadline = Date().addingTimeInterval(3)
         while pipeline.content.markingRead.contains(target.key) && Date() < deadline { RunLoop.current.run(until: Date().addingTimeInterval(0.01)) }
         assert(sent == [["m1", "m2"]] && pipeline.content.readAccepted.contains(target.key))
-        var crowded = target; crowded.messageIDs = (0...100).map { "x\($0)" }
-        pipeline.markChatRead(crowded)
-        assert(sent.count == 1 && pipeline.content.readStatuses[target.key] == markReadLimitText)
+        var crowded = target; crowded.messageIDs = (0..<250).map { "x\($0)" }
+        pipeline.content.requestMarkRead(crowded)
+        let later = Date().addingTimeInterval(3)
+        while pipeline.content.markingRead.contains(target.key) && Date() < later { RunLoop.current.run(until: Date().addingTimeInterval(0.01)) }
+        assert(sent.count == 2 && sent[1] == crowded.messageIDs) // No widget-side refusal above 100.
     }
+    do {
+        // The bridge's own batching, with a stub in place of nchat.
+        let ids = (0..<250).map { "id\($0)" }
+        var batches: [[String]] = []
+        func run(_ results: [ReplyOutcome]) -> ReplyOutcome {
+            batches.removeAll()
+            return WidgetReplyBridge.markRead(cachePath: bridgeCache, chatID: "c", messageIDs: ids) { batch in
+                batches.append(batch)
+                return results[batches.count - 1]
+            }
+        }
+        guard case .accepted = run([.accepted, .accepted, .accepted]) else { preconditionFailure("250 IDs must be accepted") }
+        assert(batches.map(\.count) == [100, 100, 50] && Array(batches.joined()) == ids) // In order, every ID once.
+        let firstFailure = "Read request rejected. Reopen the widget and retry."
+        guard case .failed(let first) = run([.failed(firstFailure), .accepted, .accepted]), first == firstFailure else {
+            preconditionFailure("A first-batch failure keeps its existing text")
+        }
+        assert(batches.count == 1) // Stops at the first failure.
+        guard case .unknown = run([.unknown, .accepted, .accepted]), batches.count == 1 else {
+            preconditionFailure("A first-batch unknown stays unknown")
+        }
+        guard case .failed(let partial) = run([.accepted, .failed("Couldn't mark every message as read. Please retry."), .accepted]),
+              partial == WidgetReplyBridge.markReadPartialFailure, batches.count == 2 else {
+            preconditionFailure("A later-batch failure must say earlier messages were marked")
+        }
+        guard case .failed(let unconfirmed) = run([.accepted, .accepted, .unknown]),
+              unconfirmed == WidgetReplyBridge.markReadPartialUnknown, batches.count == 3 else {
+            preconditionFailure("A later-batch unknown must say earlier messages were marked")
+        }
+        assert(partial.hasPrefix("Marked some messages as read") && !partial.lowercased().contains("resend"))
+    }
+    print("PASS: mark-read batching: 250 IDs → 100/100/50 in order; first-batch failure keeps its text and stops; later-batch failure or timeout reports partial marking")
     print("PASS: mark-read bridge failures say \"\(WidgetReplyBridge.markReadNotRunning)\", not the composer's draft wording")
     if case .failed = WidgetReplyBridge.submit(cachePath: path, chatID: "test", referenceID: "id", text: " ") {} else {
         assertionFailure("Empty reply must not queue anything")

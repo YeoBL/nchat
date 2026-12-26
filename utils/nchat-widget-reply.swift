@@ -92,14 +92,26 @@ enum WidgetReplyBridge {
         complete = true
     }
 
-    static func markRead(cachePath: String, chatID: String, messageIDs: [String]) -> ReplyOutcome {
+    // nchat accepts at most this many IDs per read request.
+    static let markReadBatchSize = 100
+    static let markReadPartialFailure = "Marked some messages as read; the rest failed. Check the chat in nchat before retrying."
+    static let markReadPartialUnknown = "Marked some messages as read; the rest weren't confirmed. Check the chat in nchat before retrying."
+
+    // Batches run in order and the first failure stops the run, so a later
+    // failure means earlier batches were already marked: say so honestly.
+    static func markRead(cachePath: String, chatID: String, messageIDs: [String],
+                         submitBatch: (([String]) -> ReplyOutcome)? = nil) -> ReplyOutcome {
         guard !messageIDs.isEmpty else { return .failed("No messages to mark as read.") }
-        for offset in stride(from: 0, to: messageIDs.count, by: 100) {
-            let batch = Array(messageIDs[offset..<min(offset + 100, messageIDs.count)])
-            guard batch.allSatisfy({ !$0.isEmpty && !$0.contains("\n") }) else { return .failed("Invalid message identifier.") }
-            let outcome = submit(cachePath: cachePath, chatID: chatID, referenceID: batch.joined(separator: "\n"), text: "mark-read", markRead: true)
+        guard messageIDs.allSatisfy({ !$0.isEmpty && !$0.contains("\n") }) else { return .failed("Invalid message identifier.") }
+        let send = submitBatch ?? { batch in
+            submit(cachePath: cachePath, chatID: chatID, referenceID: batch.joined(separator: "\n"), text: "mark-read", markRead: true)
+        }
+        for offset in stride(from: 0, to: messageIDs.count, by: markReadBatchSize) {
+            let outcome = send(Array(messageIDs[offset..<min(offset + markReadBatchSize, messageIDs.count)]))
             if case .accepted = outcome { continue }
-            return outcome
+            if offset == 0 { return outcome }
+            if case .unknown = outcome { return .failed(markReadPartialUnknown) }
+            return .failed(markReadPartialFailure)
         }
         return .accepted
     }
