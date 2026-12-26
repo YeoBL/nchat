@@ -426,9 +426,21 @@ void TestPerAccountStatus()
   Status::Set(whatsapp, Status::FlagOffline);
   model.GetImpl().m_View->Draw();
   const std::string top = Row(0);
-  assert(top.find("TG Online") != std::string::npos);
-  assert(top.find("WA Offline") != std::string::npos);
+  // Full names right after the app name; the offline account comes first.
+  assert(top.find(" nchat  WhatsApp Offline \xc2\xb7 Telegram Online") == 0);
   model.Cleanup();
+
+  // Narrow bars fall back to WA/TG, then trim; never a negative pad.
+  std::vector<std::pair<int, int>> spans;
+  const std::vector<std::pair<std::string, uint32_t>> accounts = {
+    { "Telegram_x", Status::FlagOnline }, { "WhatsAppMd_x", Status::FlagOffline } };
+  assert(UiTopView::LayoutAccounts(accounts, 200, spans) == L"WhatsApp Offline \x00B7 Telegram Online");
+  assert(spans.size() == 1 && spans[0].first == 0 && spans[0].second == 16);
+  assert(UiTopView::LayoutAccounts(accounts, 22, spans) == L"WA Offline \x00B7 TG Online");
+  assert(StrUtil::WStringWidth(UiTopView::LayoutAccounts(accounts, 5, spans)) <= 5);
+  assert(UiTopView::LayoutAccounts(accounts, -3, spans).empty());
+  assert(UiTopView::IsAccountAlert(Status::FlagOnline | Status::FlagConnecting));
+  assert(!UiTopView::IsAccountAlert(Status::FlagOnline | Status::FlagSyncing));
 }
 
 void TestHistoryDividers()
