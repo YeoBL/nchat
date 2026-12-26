@@ -1418,7 +1418,7 @@ def cmd_current(args):
         # Exit even when SIGHUP was ignored by whatever launched the viewer.
         signal.signal(signal.SIGHUP, _hang_up)
         try:
-            curses.wrapper(browse_current, args)
+            run_screen(browse_current, args)
         except KeyboardInterrupt:
             return
         except TerminalLost:
@@ -1428,6 +1428,24 @@ def cmd_current(args):
                 terminal_gone()  # Restoring a vanished terminal can fail too.
                 return
             sys.exit('This terminal could not open the status screen. Use nchat-presence current --plain.')
+
+
+def run_screen(function, *args):
+    """curses.wrapper without start_color(): the viewer uses no colour, so
+    the terminal keeps its own foreground and background (wrapper's
+    start_color would paint every cell white on black)."""
+    import curses
+    stdscr = curses.initscr()
+    try:
+        curses.noecho()
+        curses.cbreak()
+        stdscr.keypad(True)
+        return function(stdscr, *args)
+    finally:
+        stdscr.keypad(False)
+        curses.echo()
+        curses.nocbreak()
+        curses.endwin()
 
 
 def terminal_gone():
@@ -1657,16 +1675,35 @@ def self_test():
             cmd_list(args)
         check("Masked Name" not in output.getvalue(), "masked phone digits never resolve a JID")
 
-        # Time filters: markers respect bounds too. Everything predates 23:00.
+        # Time filters: markers respect bounds too. Fixture records run from
+        # 22:13:20 to 23:03:20 UTC on 14 Nov 2023; give the bounds an explicit
+        # offset so the result is the same in every local timezone.
         args.pattern = "61234"
-        args.since = "2023-11-14 23:00"
+        args.since = "2023-11-14 23:04+00:00"
         try:
             with contextlib.redirect_stdout(io.StringIO()):
                 cmd_show(args)
             check(False, "since filter must exclude older records")
         except SystemExit as exc:
             check(exc.code != 0, "since filter applies")
+        # The same instant written in +08 must select the same records.
+        for since in ("2023-11-14 22:35+00:00", "2023-11-15 06:35+08:00"):
+            args.since = since
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                cmd_show(args)
+            check(fmt(1700001500000) in output.getvalue()
+                  and fmt(1700000000000) not in output.getvalue(),
+                  "since filter keeps later records and drops earlier ones (%s)" % since)
         args.since = None
+        args.until = "2023-11-14 22:20+00:00"
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            cmd_show(args)
+        check(fmt(1700000000000) in output.getvalue()
+              and fmt(1700001500000) not in output.getvalue(),
+              "until filter keeps earlier records only")
+        args.until = None
 
         # No-match exits non-zero for both show and summary.
         args.pattern = "does-not-exist"

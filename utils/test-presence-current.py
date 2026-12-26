@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import pty
+import re
 import select
 import signal
 import sqlite3
@@ -54,6 +55,18 @@ class Window:
         if isinstance(key, Exception):
             raise key
         return key
+
+
+COLOUR_PARAMETERS = set(range(30, 39)) | set(range(40, 49)) | set(range(90, 98)) | set(range(100, 108))
+
+
+def check_no_colour(output):
+    """Only bold, dim and reverse: no SGR sets a colour (39/49 reset to the
+    terminal's own defaults and are allowed)."""
+    for match in re.finditer(rb'\x1b\[([0-9;]*)m', bytes(output)):
+        parameters = {int(value) for value in match.group(1).split(b';') if value}
+        check(not parameters & COLOUR_PARAMETERS,
+              'Terminal output sets a colour: %r' % match.group(0))
 
 
 def terminal_check(args, width, interrupt=False, linking=False, history_query='jamie'):
@@ -129,6 +142,7 @@ def terminal_check(args, width, interrupt=False, linking=False, history_query='j
                 break
         check(finished, 'Native terminal UI did not respond to q')
         check(b'Traceback' not in output, 'Native terminal UI raised an exception')
+        check_no_colour(output)
     finally:
         if not finished:
             os.kill(child, signal.SIGKILL)
@@ -185,6 +199,7 @@ def terminal_live_check():
                     check(os.waitstatus_to_exitcode(status) == 0, 'Live terminal failed to exit')
                     break
             check(finished and b'Traceback' not in output, 'Live terminal failed')
+            check_no_colour(output)
         finally:
             if not finished:
                 os.kill(child, signal.SIGKILL)
@@ -434,12 +449,17 @@ with tempfile.TemporaryDirectory(prefix='nchat-current-ui-') as temporary:
     frames = ['\n'.join(value[0] for _, value in sorted(frame.items())) for frame in window.frames]
     check(any('Online periods' in frame for frame in frames), 'Enter does not open the online table')
     check('Latest status' in frames[-1], 'Back from the table does not restore the list')
-    for colour_setup in ('disabled', 'unsupported'):
-        window = Window(['q'], 80)
-        environment = {'NO_COLOR': '1'} if colour_setup == 'disabled' else {}
-        failure = AssertionError('NO_COLOR ignored') if colour_setup == 'disabled' else curses.error('synthetic unsupported colour')
-        with patch.dict(os.environ, environment, clear=True), patch.object(curses, 'curs_set'), patch.object(curses, 'has_colors', return_value=True), patch.object(curses, 'start_color', side_effect=failure):
-            app.browse_current(window, args)
+    # No colour at all, NO_COLOR or not: the screens never touch colour
+    # state (the real-terminal checks also scan the output for colour SGR).
+    for environment in ({'NO_COLOR': '1'}, {}):
+        colour_calls = {name: patch.object(curses, name, side_effect=AssertionError(name + ' called'))
+                        for name in ('start_color', 'use_default_colors', 'init_pair', 'color_pair')}
+        with patch.dict(os.environ, environment), patch.object(curses, 'curs_set'), \
+             contextlib.ExitStack() as stack:
+            for patcher in colour_calls.values():
+                stack.enter_context(patcher)
+            app.browse_current(Window(['\n', 'q', 'q'], 80), args)
+            app.pick_person_link(Window(['\x1b'], 80), alex_person, people)
     window = Window(['j', 'r', 'q'], 80)
     with patch.object(curses, 'curs_set'), patch.object(curses, 'has_colors', return_value=False):
         app.browse_current(window, args)
