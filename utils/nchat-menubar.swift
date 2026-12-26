@@ -579,8 +579,8 @@ final class ChatActionButton: NSButton {
 struct DismissedChat {
     let id = UUID()
     let chat: UnreadChat
-    var entries: Set<String>
-    var expires: Date
+    let entries: Set<String>
+    let expires: Date
     var restoring = false
     var error: String? = nil
 }
@@ -1316,10 +1316,8 @@ final class UnreadPopoverController: NSViewController, NSTextViewDelegate {
         guard !entries.isEmpty else { rebuild(); return }
         // After ⌥⌘↩ the send announcement already says it was dismissed.
         if !afterSend { onAnnounce("Dismissed \(clean(chat.name)). Undo is available for 10 seconds.") }
-        // A repeat dismissal of the same chat extends one row; Undo restores both sets.
-        let earlier = dismissals.filter { $0.chat.key == chat.key }.reduce(Set<String>()) { $0.union($1.entries) }
-        dismissals.removeAll { $0.chat.key == chat.key }
-        dismissals.insert(DismissedChat(chat: chat, entries: entries.union(earlier), expires: now.addingTimeInterval(undoWindow)), at: 0)
+        // Each Undo covers only the IDs newly persisted by this action.
+        dismissals.insert(DismissedChat(chat: chat, entries: entries, expires: now.addingTimeInterval(undoWindow)), at: 0)
         rebuild()
         DispatchQueue.main.asyncAfter(deadline: .now() + undoWindow + 0.1) { [weak self] in self?.pruneDismissals() }
     }
@@ -2519,11 +2517,23 @@ func selfTest() throws {
         assert(ui.document.subviews.compactMap { $0 as? UndoButton }.isEmpty)
         ui.pruneDismissals()
         assert(ui.dismissals.isEmpty && restores == 0)
-        ui.didDismiss(target, entries: ["one\na"])
-        ui.didDismiss(target, entries: ["one\nb"]) // Same chat again: one row, both sets.
-        assert(ui.dismissals.count == 1 && ui.dismissals[0].entries == ["one\na", "one\nb"])
+        let now = Date()
+        ui.didDismiss(target, entries: ["one\na"], now: now.addingTimeInterval(-3))
+        let first = ui.dismissals[0]
+        ui.didDismiss(target, entries: ["one\nb"], now: now)
+        let second = ui.dismissals[0]
+        assert(ui.dismissals.count == 2 && first.id != second.id && first.expires < second.expires)
+        assert(first.entries == ["one\na"] && second.entries == ["one\nb"])
         ui.didDismiss(target, entries: []) // Nothing new: no extra row.
-        assert(ui.dismissals.count == 1)
+        assert(ui.dismissals.count == 2)
+        ui.onUndoDismiss = { dismissal in
+            assert(dismissal.id == second.id && dismissal.entries == ["one\nb"])
+            restores += 1
+        }
+        ui.document.subviews.compactMap { $0 as? UndoButton }.first { $0.dismissal == second.id }!.performClick(nil)
+        ui.completeUndo(second.id, error: nil)
+        assert(restores == 1 && ui.dismissals.map(\.id) == [first.id] && ui.dismissals[0].expires == first.expires)
+        print("PASS: Undo of a second dismissal in the same chat leaves the first dismissal and deadline intact")
         ui.completeUndo(ui.dismissals[0].id, error: "Couldn't undo. Please retry.")
         ui.rebuild()
         assert(labels().contains("Couldn't undo. Please retry.") && ui.dismissals.count == 1)
