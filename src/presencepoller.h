@@ -100,6 +100,10 @@ public:
                                 int64_t p_HiddenDetectMs,
                                 bool p_CanObserve);
 
+  // Bring the selected contacts' next polls forward after a successful
+  // availability announce. Requests still share the normal dispatch budget.
+  void RefreshSubscriptions(const std::string& p_ProfileId);
+
   // Exponential interpolation between the fast and slow intervals at a
   // candidate rank. Rank 0 returns the fast interval, the last rank the
   // slow interval; the gap between neighbouring ranks grows with the rank.
@@ -169,6 +173,7 @@ private:
   static const size_t s_MaxDispatchPerTick = 5;
   static const int64_t s_MaxEligibleDeltaMs = 5 * 60 * 1000; // cap per-tick gap
   static const int64_t s_StateSaveIntervalMs = 60 * 1000;    // soft-dirty checkpoint
+  static const int64_t s_SubscriptionRefreshWindowMs = 5000;
   static const int64_t s_MinDispatchGapMs = 150; // floor between dispatch bursts
 
   static std::string EscapeJson(const std::string& p_Str);
@@ -209,6 +214,7 @@ private:
   std::unordered_map<std::string, std::unordered_map<std::string, int64_t>> m_NextPollMs;
   std::unordered_map<std::string, std::unordered_map<std::string, int64_t>> m_ScheduledInterval;
   std::unordered_map<std::string, int64_t> m_LastDispatchMs;
+  std::unordered_set<std::string> m_RefreshSubscriptions;
   std::unordered_map<std::string, std::unordered_set<std::string>> m_Tracked;
   std::unordered_map<std::string, std::unordered_set<std::string>> m_PrevSelected;
   std::unordered_map<std::string, int64_t> m_LastTickMs;
@@ -337,6 +343,11 @@ inline int64_t PresencePoller::UniformInt(int64_t p_Lo, int64_t p_Hi)
   return dist(m_Rng);
 }
 
+inline void PresencePoller::RefreshSubscriptions(const std::string& p_ProfileId)
+{
+  m_RefreshSubscriptions.insert(p_ProfileId);
+}
+
 inline std::vector<std::string> PresencePoller::Tick(int64_t p_SteadyMs, int64_t p_WallMs,
                                                      const std::string& p_ProfileId,
                                                      const std::vector<std::string>& p_Candidates,
@@ -455,6 +466,18 @@ inline std::vector<std::string> PresencePoller::Tick(int64_t p_SteadyMs, int64_t
       const int64_t interval = userInterval(rank[userId]);
       nextPoll[userId] = p_SteadyMs + UniformInt(0, interval - 1);
       scheduled[userId] = interval;
+    }
+  }
+
+  // Spread the renewals over a short window so profiles with many contacts
+  // don't queue them all at once. Keep earlier future deadlines and spread
+  // overdue polls back out over the same short window.
+  if (p_CanObserve && !nowSelected.empty() && m_RefreshSubscriptions.erase(p_ProfileId))
+  {
+    for (auto& poll : nextPoll)
+    {
+      const int64_t deadline = p_SteadyMs + UniformInt(0, s_SubscriptionRefreshWindowMs - 1);
+      poll.second = poll.second < p_SteadyMs ? deadline : std::min(poll.second, deadline);
     }
   }
 

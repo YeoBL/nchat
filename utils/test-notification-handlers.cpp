@@ -239,6 +239,95 @@ static void TestPresenceStatus()
   std::cout << "PASS: WhatsApp presence refresh on chat/focus, supplied last-seen rendering, hidden timestamps, and Telegram isolation\n";
 }
 
+static void TestPresenceAvailabilityTimer()
+{
+  const std::string profile = "WhatsAppMd_presence_refresh";
+  const std::string telegram = "Telegram_presence_refresh";
+  UiConfig::SetBool("online_status_dynamic", true);
+  UiConfig::SetBool("presence_keep_available", true);
+  UiConfig::SetBool("online_status_share", true);
+  UiModel::Impl model(nullptr);
+  auto protocol = std::make_shared<PresenceTestProtocol>();
+  auto telegramProtocol = std::make_shared<PresenceTestProtocol>();
+  telegramProtocol->whatsapp = false;
+  model.m_Protocols[profile] = protocol;
+  model.m_Protocols[telegram] = telegramProtocol;
+  model.m_TerminalActive = false;
+  auto reconnect = std::make_shared<ConnectNotify>(profile);
+  reconnect->success = true;
+  reconnect->isReconnect = true;
+  auto announce = std::make_shared<SetStatusNotify>(profile);
+  announce->isOnline = true;
+  Status::Set(profile, Status::FlagOnline);
+  Status::Set(telegram, Status::FlagOnline);
+  model.SetStatusOnline(telegram, true);
+  telegramProtocol->requests.clear();
+
+  model.MessageHandler(reconnect);
+  assert(protocol->availability == std::vector<bool>{true});
+  auto& pending = model.m_PresencePoller.m_RefreshSubscriptions;
+  model.MessageHandler(announce);
+  assert(pending.empty()); // A failed announce does not trigger a resubscribe.
+  announce->success = true;
+  model.MessageHandler(announce);
+  assert(pending.empty()); // Availability sharing alone may run with background polling off.
+  UiConfig::SetNum("presence_poll_enabled", 1);
+  model.MessageHandler(announce);
+  assert(pending.erase(profile) == 1);
+
+  constexpr int64_t interval = 300000;
+  const int64_t due = model.m_NextPresenceAvailabilityMs.at(profile);
+  model.RefreshPresenceAvailability(due - 1);
+  assert(protocol->availability.size() == 1);
+  model.RefreshPresenceAvailability(due);
+  model.RefreshPresenceAvailability(due + 1);
+  assert((protocol->availability == std::vector<bool>{true, true}));
+  assert(pending.empty()); // The periodic send must also complete successfully first.
+  model.MessageHandler(announce);
+  assert(pending.erase(profile) == 1);
+  assert(model.m_NextPresenceAvailabilityMs.at(profile) == due + interval);
+  assert(telegramProtocol->requests.empty());
+
+  Status::Clear(profile, Status::FlagOnline);
+  model.RefreshPresenceAvailability(due + interval);
+  assert(protocol->availability.size() == 2);
+  Status::Set(profile, Status::FlagOnline | Status::FlagAway);
+  model.RefreshPresenceAvailability(due + interval);
+  assert(protocol->availability.size() == 3); // Retry a failed announce while still meant to be available.
+
+  model.SetStatusOnline(profile, false);
+  model.MessageHandler(announce); // An earlier announce completes after we asked to go offline.
+  model.RefreshPresenceAvailability(due + 2 * interval);
+  assert((protocol->availability == std::vector<bool>{true, true, true, false}));
+  assert(pending.empty());
+
+  UiConfig::SetBool("presence_keep_available", false);
+  model.MessageHandler(reconnect);
+  assert(!protocol->availability.back()); // Still follows focus.
+  model.m_TerminalActive = true;
+  model.MessageHandler(reconnect);
+  assert(protocol->availability.back());
+  model.MessageHandler(announce);
+  const size_t optOutRequests = protocol->availability.size();
+  model.RefreshPresenceAvailability(due + 3 * interval);
+  assert(protocol->availability.size() == optOutRequests);
+  assert(pending.empty());
+
+  UiConfig::SetBool("presence_keep_available", true);
+  UiConfig::SetBool("online_status_share", false);
+  model.MessageHandler(reconnect);
+  model.RefreshPresenceAvailability(due + 4 * interval);
+  assert(protocol->availability.size() == optOutRequests);
+  assert(!(Status::GetProfileFlags(profile) & Status::FlagAway));
+
+  Status::Clear(profile, Status::FlagOnline);
+  Status::Clear(telegram, Status::FlagOnline);
+  UiConfig::SetBool("online_status_share", true);
+  UiConfig::SetBool("online_status_dynamic", false);
+  UiConfig::SetNum("presence_poll_enabled", 0);
+  std::cout << "PASS: WhatsApp availability timer, announce feedback, disconnects and opt-outs\n";
+}
+
 static void TestPresencePollModel()
 {
   UiConfig::SetNum("presence_poll_enabled", 1);
@@ -805,6 +894,7 @@ int main(int argc, char** argv)
   // inject GetPresenceRequest into unrelated request-sequence assertions.
   UiConfig::SetNum("presence_poll_enabled", 0);
   TestPresenceStatus();
+  TestPresenceAvailabilityTimer();
   TestPresencePollModel();
   TestPairedPresencePoll();
   TestTypingExpiry();

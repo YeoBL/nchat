@@ -2,6 +2,7 @@ package main
 
 import (
 	"math"
+	"os"
 	"testing"
 	"time"
 
@@ -50,5 +51,22 @@ func TestPresenceSuppliedTimestampsAndAliases(t *testing.T) {
 	handler.HandlePresence(nil)
 	for _, from := range []types.JID{types.EmptyJID, types.NewJID("123", types.GroupServer), types.StatusBroadcastJID, types.NewJID("123", types.NewsletterServer)} {
 		handler.HandlePresence(&events.Presence{From: from})
+	}
+}
+
+func TestPresenceAnnounceWriteFailure(t *testing.T) {
+	if os.Getenv("NCHAT_TEST_NATIVE_LOGS") != "1" {
+		t.Skip("run utils/test-whatsapp-group-names.sh for native callback stubs")
+	}
+
+	const connID = -803
+	client := whatsmeow.NewClient(&store.Device{PushName: "Offline fixture"}, nil)
+	clients[connID] = client
+	t.Cleanup(func() { delete(clients, connID) })
+
+	// A client with a push name but no socket reaches the actual SendPresence
+	// call. Its write failure must reach the C++ SetStatusNotify.
+	if result := WmSendStatus(connID, 1); result != -1 {
+		t.Fatalf("availability write on disconnected client returned %d, want -1", result)
 	}
 }

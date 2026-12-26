@@ -4057,20 +4057,20 @@ func WmSendStatus(connId int, isOnline int) int {
 	ctx := context.TODO()
 	err := client.SendPresence(ctx, presence)
 	if err != nil {
-		LOG_WARNING("Failed to send presence")
+		LOG_WARNING(fmt.Sprintf("Failed to send presence: %v", err))
 		if isOnline == 1 {
-			// A failed availability announce means the server will not
-			// deliver peer presence; mark away so eligibility pauses
-			// instead of accruing against a broken subscription.
+			// Pause polling while availability is unconfirmed. A later
+			// successful announce will make the profile eligible again.
 			CWmSetStatus(connId, FlagAway)
 		}
+		return -1
+	}
+
+	LOG_TRACE("Sent presence ok")
+	if isOnline == 1 {
+		CWmClearStatus(connId, FlagAway)
 	} else {
-		LOG_TRACE("Sent presence ok")
-		if isOnline == 1 {
-			CWmClearStatus(connId, FlagAway)
-		} else {
-			CWmSetStatus(connId, FlagAway)
-		}
+		CWmSetStatus(connId, FlagAway)
 	}
 
 	return 0

@@ -428,7 +428,7 @@ void WmChat::PerformRequest(std::shared_ptr<RequestMessage> p_RequestMessage)
       {
         // Background presence sampling: renew the presence subscription for
         // this contact so the server pushes its current status.
-        LOG_DEBUG("get presence");
+        LOG_TRACE("get presence");
         std::shared_ptr<GetPresenceRequest> getPresenceRequest =
           std::static_pointer_cast<GetPresenceRequest>(p_RequestMessage);
         std::string userId = getPresenceRequest->userId;

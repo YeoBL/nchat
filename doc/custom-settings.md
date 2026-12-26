@@ -197,14 +197,23 @@ WhatsApp samples come from presence subscriptions, so WhatsApp data only
 flows while this installation is online (see `online_status_share`). The
 files stay on this machine and are never uploaded.
 
-`presence_keep_available=1` (the default) keeps WhatsApp announced available
-while nchat is unfocused or running in a detached Screen, so WhatsApp history
-keeps flowing. Telegram still follows `online_status_dynamic`. The cost is that
-WhatsApp can hold back phone notifications while this installation is
-available, and contacts can see you online whenever nchat runs. Set
-`presence_keep_available=0` to let WhatsApp follow terminal focus again, which
-limits WhatsApp history to focused periods. Quitting nchat still announces
-offline.
+With `online_status_share=1`, the default `presence_keep_available=1` keeps
+WhatsApp announced available while nchat is unfocused or running in a detached
+Screen. While connected, nchat refreshes that announcement after five minutes
+without another availability announcement. After a successful availability
+write, including on reconnect, the background poller brings forward its next
+WhatsApp subscriptions within a five-second scheduling window using its usual
+dispatch limits. It then returns to the configured polling intervals. TRACE
+logs record availability refreshes and subscription requests. A history
+heartbeat repeats the last observation and can continue during a delivery gap.
+
+Telegram still follows `online_status_dynamic`. WhatsApp can hold back phone
+notifications while this installation is available, and contacts can see you
+online whenever nchat runs. Set `presence_keep_available=0` to follow
+`online_status_dynamic` for WhatsApp as well. This restores focus-based
+availability when dynamic status is enabled and disables the extra refreshes.
+`online_status_share=0` disables availability announcements. Quitting nchat
+still announces offline when status sharing is enabled.
 
 ### Latest reported status screen
 

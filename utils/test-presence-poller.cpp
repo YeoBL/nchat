@@ -379,6 +379,39 @@ int main(int argc, char* argv[])
   }
 
   {
+    // An availability announce brings slow subscriptions forward even after
+    // a long disconnect, with the same dispatch cap and minimum burst gap.
+    PresencePoller poller;
+    assert(poller.Init(dir, 712));
+    const std::string whatsapp = "WhatsAppMd_refresh_test";
+    std::vector<std::string> candidates;
+    for (int i = 0; i < 30; ++i) candidates.push_back("peer" + std::to_string(i));
+    const int64_t interval = 120000;
+    const auto tick = [&](int64_t time, bool ready) {
+      return poller.Tick(time, time + kWallOffset, whatsapp, candidates, interval, interval, 0, ready);
+    };
+    assert(tick(kBase, true).empty());
+    poller.RefreshSubscriptions(whatsapp);
+    poller.RefreshSubscriptions(whatsapp); // Multiple announcements coalesce before a tick.
+    const int64_t reconnectTime = kBase + 3 * interval;
+    assert(tick(reconnectTime, false).empty()); // Retain the refresh until available.
+
+    std::unordered_set<std::string> renewed;
+    int64_t lastDispatch = 0;
+    for (int64_t offset = 1; offset <= 6000; offset += 50)
+    {
+      const auto due = tick(reconnectTime + offset, true);
+      assert(due.size() <= 5);
+      if (due.empty()) continue;
+      assert(offset - lastDispatch >= 150 || lastDispatch == 0);
+      lastDispatch = offset;
+      for (const auto& id : due) assert(renewed.insert(id).second);
+    }
+    assert(renewed.size() == candidates.size());
+    assert(tick(reconnectTime + 10000, true).empty()); // Resume the normal cadence.
+  }
+
+  {
     // Dispatch budget and long-gap re-phasing.
     std::vector<std::string> many;
     for (int i = 0; i < 30; ++i)
