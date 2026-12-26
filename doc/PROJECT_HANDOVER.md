@@ -232,7 +232,7 @@ isolated PTYs and temporary synthetic images.
 | `local-features/state` | Persistent terminal drafts, local folders and bookmarks |
 | `widget-replies/` | Private reply/read/poll requests and acknowledgements |
 | `peek-downloads/` | Private explicit-download requests |
-| `widget-dismissed.json` | Exact message IDs hidden by local Clear |
+| `widget-dismissed.json` | Exact message IDs hidden by local Dismiss |
 | `menubar-state.json` | Widget diagnostic snapshot |
 | `menubar-error.log`, `log.txt` | Widget launch errors and core logs, potentially private |
 | `helpers/` | Recorder/transcriber helper apps |
@@ -296,7 +296,7 @@ once, and requests read only after acceptance. Messages arriving after submissio
 remain eligible for notification. Ambiguous timeouts retain uncertainty and
 must be resolved without automatically resending the reply.
 
-Clear stores local dismissal IDs. Mark as read must reach the service and
+Dismiss stores local dismissal IDs. Mark as read must reach the service and
 reconcile its result. Telegram's fixed path loads exact targets, uses the
 appropriate chat/forum source, and confirms the resulting read checkpoint.
 Metadata-only poll queries fetch counts and eligibility with `includeVoters=false`.
@@ -799,16 +799,17 @@ Same-name contacts require explicit confirmation. Search includes linked aliases
 and complete cached numbers, including formatted number queries.
 Its source is `utils/nchat-presence` and its installed entry point is
 `/Users/bingl/.local/bin/nchat-presence`. Use `current --plain` for grouped text.
-Tab changes service, / or Ctrl+F (also f) searches names/numbers, r reloads the
-cache immediately and q quits. Both status and an open history detect changed
+Tab cycles All/Telegram/WhatsApp; F1 or ? opens help, / or Ctrl+F (also f)
+searches names/numbers, r reloads the cache immediately and q quits. Both status and an open history detect changed
 local history, contact databases/WALs and manual links every second. Unchanged
 files are checked by metadata without reparsing. Automatic refresh retains the
 query, selected identity and history anchor, and retries read failures. Existing
 viewer processes must be reopened once to load an installed helper update.
 Search filters while typing. Arrow/page keys leave text-entry
 mode and navigate results.
-The view labels stale reports after five minutes and ignores heartbeat records
-for freshness. Regression coverage is `python3 utils/test-presence-current.py`.
+The Auto-refresh view labels reported or previously online statuses, marks stale
+offline and coarse reports after five minutes, and ignores heartbeat records for
+freshness. Regression coverage is `python3 utils/test-presence-current.py`.
 The weighted acceptance review is `doc/nchat-presence-ui-review.md`. This helper
 was upgraded directly with a private recovery copy under
 `~/.local/.nchat-helper-install/backups`. The portable helper installer's target
@@ -834,11 +835,16 @@ unread messages read. Home/End only move within the composer; F9 jumps to the
 newest message. F1 never runs a command on a bare Enter, and asks before send,
 delete or quit.
 
-In the widget, Command+Enter sends and Control+Command+Enter sends then marks the
-captured chat messages read after acceptance. Plain Enter inserts a newline.
-Command+A selects the reply draft and Command+C copies selected preview text.
+In the widget, Command+Enter sends, Option+Command+Enter sends and dismisses,
+and Control+Command+Enter sends then marks captured chat messages read after
+acceptance without confirmation, sending receipts even when F7 is off. Plain
+Enter inserts a newline.
+Command+A selects the message draft and Command+C copies selected preview text.
 Live clipboard/browser verification has narrower coverage than the synthetic
 keyboard wiring tests.
+
+Peek returns to its picker on Esc or q; F1/? opens help and F9 jumps to newest.
+The picker retains its query and selection. No launch key is assigned.
 
 <!-- The compact table below is a handover snapshot, not a second live status store. -->
 
@@ -852,11 +858,11 @@ keyboard wiring tests.
 | Widget stable animated layout | Offline verified | Expand/collapse / Back | `d7fc7476` |
 | Widget dismissal and reset | Offline verified | Outside click / Escape / × | `d7fc7476`, `4c333c8f` |
 | Widget images and full Preview | Live unverified | Expand → click image | `87ad00d0`, `131e2d68` |
-| Widget replies | Live unverified | Expand → Reply | `8b3a717f`, `e165e620` |
+| Widget replies | Live unverified | Expand → Message… | `8b3a717f`, `e165e620` |
 | Widget keyboard reply shortcuts | Offline verified | ⌘Enter sends / ⌃⌘Enter sends and mark as read / plain Enter: newline | `94b4bb33`, `8716d0f9`, `5d5d4b2d` |
 | Widget Select All | Offline verified | ⌘A in the reply text box | `eae5b4e4` |
-| Widget Clear | Offline verified | Expand → Clear | `de9bd9e9` |
-| Widget Mark as read | Telegram user-confirmed | Expand → Mark as read | `de9bd9e9`, `e165e620`, `08a9dc7e`, `9ea884d7` |
+| Widget Dismiss | Offline verified | Dismiss → Undo within 10 seconds | `de9bd9e9` |
+| Widget Mark as read | Earlier Telegram path user-confirmed; updated flow synthetic only | Expand → Mark as read → confirm | `de9bd9e9`, `e165e620`, `08a9dc7e`, `9ea884d7` |
 | Widget poll voting and results | Live metadata lookup verified / live voting untested | Expand unread chat → Vote / results → choose → Vote / Refresh results / Clear selection then Remove vote where permitted | `93188534`, `4f701629`, `f93944f3` |
 | Widget copy and links | Live unverified | Select text → ⌘C / click link | `22592736` |
 | Widget native WhatsApp reconciliation | Config-dependent | Automatic when that local database is available | `4c333c8f` |
