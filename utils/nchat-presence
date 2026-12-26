@@ -7,11 +7,11 @@
 # Current-status browser with private display links and explicit legacy commands.
 # Parses the local JSONL files written by the presence poller under
 # <config>/nchat/presence/ and never contacts any service.
-# Press Enter on a contact to browse their full presence history.
+# Press Enter on a contact to browse their full presence history; F1 for help.
 #
 # Usage:
 #   nchat-presence [current] [PATTERN] [--plain] [--dir DIR] [--profile NAME]
-#   nchat-presence list [PATTERN] [--dir DIR] [--profile NAME]
+#   nchat-presence list [PATTERN] [--dir DIR] [--profile NAME] [--since WHEN] [--until WHEN]
 #   nchat-presence show PATTERN [--dir DIR] [--profile NAME] [-n N | --all]
 #         [--no-heartbeats] [--since WHEN] [--until WHEN] [--online-only]
 #   nchat-presence summary [PATTERN] [--dir DIR] [--profile NAME]
@@ -31,9 +31,11 @@ import heapq
 import io
 import json
 import os
+import signal
 import sqlite3
 import sys
 import tempfile
+import textwrap
 import time
 import stat
 import unicodedata
@@ -83,8 +85,29 @@ def clean(text):
     return "".join(out)
 
 
-def warn(message):
+_warning_kinds = None
+
+
+def warn(message, kind="read"):
+    """Print a warning. kind tells the status screen whether it can recover
+    by retrying ("read") or will see the same thing again until the file
+    changes ("skipped" records, unreadable "links")."""
     print("%s: warning: %s" % (PROGRAM, clean(message)), file=sys.stderr)
+    if _warning_kinds is not None:
+        _warning_kinds.add(kind)
+
+
+@contextlib.contextmanager
+def collected_warnings():
+    """Silence warnings and collect their kinds for the status screen."""
+    global _warning_kinds
+    previous, kinds = _warning_kinds, set()
+    _warning_kinds = kinds
+    try:
+        with contextlib.redirect_stderr(io.StringIO()):
+            yield kinds
+    finally:
+        _warning_kinds = previous
 
 
 def load_contacts(appdir, profile):
@@ -258,7 +281,7 @@ def iter_records(directory, profile_filter=None, since=None, until=None):
                 try:
                     line = raw.decode("utf-8").strip()
                 except UnicodeDecodeError:
-                    warn("%s:%d is not valid UTF-8; skipping" % (path, line_number))
+                    warn("%s:%d is not valid UTF-8; skipping" % (path, line_number), "skipped")
                     continue
                 if not line:
                     continue
@@ -267,7 +290,7 @@ def iter_records(directory, profile_filter=None, since=None, until=None):
                 except (json.JSONDecodeError, ValueError, RecursionError):
                     continue  # torn tail or pathological nesting
                 if not valid_record(record):
-                    warn("skipping malformed record in %s:%d" % (path, line_number))
+                    warn("skipping malformed record in %s:%d" % (path, line_number), "skipped")
                     continue
                 # Date bounds apply to every record kind, markers included.
                 if since is not None and record["ts"] < since:
@@ -496,6 +519,7 @@ def current_contacts(args):
             continue
         key = (profile, record["u"])
         item = latest.setdefault(key, {"key": key, "record": None, "hidden": False})
+        item["checked_ts"] = max(item.get("checked_ts", 0), record["ts"])
         if record.get("mark") == "hidden":
             item["hidden"] = True
         else:
@@ -617,7 +641,7 @@ def current_people(args, include_cached=False):
     try:
         links = read_contact_links(args)
     except (OSError, ValueError) as error:
-        warn(str(error) + '. Showing automatic matches.')
+        warn(str(error) + '. Showing automatic matches.', 'links')
         links = []
     wanted = {identity for pair in links for identity in pair}
     present = {item['key'] for item in contacts}
@@ -684,14 +708,19 @@ def service_contact(person, service):
     return max(candidates, key=lambda item: item['record']['ts'] if item['record'] else 0, default=None)
 
 
+FRESH_MS = 300_000    # a report at most 5 minutes old is fresh
+FUTURE_MS = 60_000    # tolerated clock difference for report times
+LABEL_CELLS = 30      # every status value is written to fit this many cells
+
+
 def report_age(timestamp, now):
     if not timestamp:
         return "No report"
-    if timestamp > now + 60_000:
+    if timestamp > now + FUTURE_MS:
         return "Clock mismatch"
     seconds = max(0, (now - timestamp) // 1000)
     if seconds < 60:
-        return "Just now"
+        return "just now"
     if seconds < 3600:
         return "%dm ago" % (seconds // 60)
     if seconds < 86400:
@@ -699,45 +728,135 @@ def report_age(timestamp, now):
     return "%dd ago" % (seconds // 86400)
 
 
-def readable_seen(timestamp, now):
-    if timestamp in (None, -1, 0):
-        return "Unavailable"
-    if timestamp == 1:
-        return "Within last month"
-    if timestamp == 2:
-        return "Within last week"
-    seen = datetime.datetime.fromtimestamp(timestamp / 1000).astimezone()
+def last_seen_phrases(seen, now):
+    """The platform's exact last-seen time, with and without the clock time.
+    The year appears only for other years."""
+    moment = datetime.datetime.fromtimestamp(seen / 1000).astimezone()
     today = datetime.datetime.fromtimestamp(now / 1000).astimezone().date()
-    if seen.date() == today:
-        return "Today " + seen.strftime("%H:%M")
-    if seen.date() == today - datetime.timedelta(days=1):
-        return "Yesterday " + seen.strftime("%H:%M")
-    return seen.strftime("%d %b %Y, %H:%M")
+    if moment.date() == today:
+        day = "today"
+    elif moment.date() == today - datetime.timedelta(days=1):
+        day = "yesterday"
+    elif moment.year == today.year:
+        day = moment.strftime("%d %b")
+    else:
+        day = moment.strftime("%d %b %Y")
+    return "Last seen %s %s" % (day, moment.strftime("%H:%M")), "Last seen " + day
 
 
 def readable_report(timestamp):
     return datetime.datetime.fromtimestamp(timestamp / 1000).astimezone().strftime('%a %d %b, %H:%M:%S %Z')
 
 
-def current_fields(item, now):
-    record = item["record"]
-    if item["hidden"]:
-        return "Unavailable", "Unavailable", "No fresh report"
+def status_report(item, now):
+    """Describe one account's latest report without claiming it is current.
+
+    Returns dict(labels, panel, checked): labels are list values, fullest
+    first, each within LABEL_CELLS where possible (narrower screens take a
+    later, shorter one); panel is the details-panel wording; checked is the
+    poll observation time (None when there is no usable one)."""
+    if item is None:
+        return dict(labels=['—'], panel='— no contact in this view', checked=None)
+    record = item['record']
+    checked = max(item.get('checked_ts') or 0, record['ts'] if record else 0) or None
+    if item['hidden']:
+        return dict(labels=['Unavailable'], panel='Unavailable', checked=checked)
     if record is None:
-        return 'No report', 'Unavailable', 'No report'
-    age = report_age(record["ts"], now)
-    if age == "Clock mismatch":
-        return "Unconfirmed", "Unavailable", age
-    fresh = 0 <= now - record["ts"] <= 300_000
-    if record.get("on"):
+        return dict(labels=['No report'], panel='No report', checked=None)
+    if record['ts'] > now + FUTURE_MS:
+        return dict(labels=['Clock mismatch'],
+                    panel='Clock mismatch · report time is ahead of this clock', checked=None)
+    fresh = now - record['ts'] <= FRESH_MS
+    if record.get('on'):
         # A cached heartbeat cannot renew an online claim.
-        state = "Online" if fresh else "Unconfirmed"
-        return state, "—", age
-    if record.get("recent"):
-        return ("Seen recently" if fresh else "Approx. (old)"), "Seen recently", age
-    if record.get("seen", -1) <= 0:
-        return "Unavailable", "Unavailable", age
-    return ("Offline" if fresh else "Offline (old)"), readable_seen(record["seen"], now), age
+        base = 'Reported online' if fresh else 'Was online'
+        return dict(labels=[base + ' · ' + report_age(record['ts'], now), base], panel=base, checked=checked)
+    seen = record.get('seen', -1)
+    if record.get('recent'):
+        forms = ['Seen recently']
+    elif seen == 2:
+        forms = ['Within a week']
+    elif seen == 1:
+        forms = ['Within a month']
+    elif seen <= 0:
+        return dict(labels=['Unavailable'], panel='Unavailable', checked=checked)
+    else:
+        forms = list(last_seen_phrases(seen, now))
+    if fresh:
+        labels = forms
+    else:
+        # Keep "stale" longer than the clock time; drop it only last.
+        labels = [form + ' · stale' for form in forms] + forms[-1:]
+    panel = labels[0]
+    labels = [label for label in labels if text_cells(label) <= LABEL_CELLS] or labels[-1:]
+    return dict(labels=labels, panel=panel, checked=checked)
+
+
+def status_label(item, now, cells=LABEL_CELLS):
+    """The fullest status value that fits; clipped only as a last resort."""
+    labels = status_report(item, now)['labels']
+    for label in labels:
+        if text_cells(label) <= cells:
+            return label
+    return fit_screen(labels[-1], cells)
+
+
+def status_detail_parts(platform, item, now, width):
+    """Details-panel parts: the platform's status, then (if any) when nchat
+    checked. Narrow panels put the second part on its own line."""
+    report = status_report(item, now)
+    if item is None:
+        return [platform + ' ' + report['panel']]
+    parts = [platform + ' ' + item['identifier'], report['panel']]
+    if report['checked']:
+        checked = 'Checked ' + report_age(report['checked'], now)
+        if width >= 120:
+            checked += ' (' + readable_report(report['checked']) + ')'
+        parts.append(checked)
+    return parts
+
+
+def status_detail(platform, item, now, width):
+    """Details-panel line: the platform's status, then when nchat checked."""
+    return ' · '.join(status_detail_parts(platform, item, now, width))
+
+
+def first_fit(candidates, width):
+    """The first candidate that fits width cells, else the last one."""
+    for candidate in candidates:
+        if text_cells(candidate) <= width:
+            return candidate
+    return candidates[-1]
+
+
+def panel_lines(person, now, width):
+    """(text, bold) lines of the selected person's details."""
+    match = 'Linked by you' if person['manual'] else 'Phone/account match' if len(person['members']) > 1 else 'Single service'
+    title = ' ' + person['name'] + ' · ' + match
+    if text_cells(title) <= width:
+        lines = [(title, True)]
+    else:
+        lines = [(' ' + fit_screen(person['name'], width - 1), True), ('   ' + match, False)]
+    for platform in SERVICES:
+        item = service_contact(person, platform)
+        parts = status_detail_parts(platform, item, now, width)
+        others = sum(value['service'] == platform for value in person['members']) - 1 if item else 0
+        if others:
+            parts[-1] += ' · +' + str(others) + ' accounts'
+        # Wrap whole parts onto indented lines rather than cutting a value.
+        line = ' ' + parts[0]
+        for part in parts[1:]:
+            if text_cells(line + ' · ' + part) <= width:
+                line += ' · ' + part
+            else:
+                lines.append((line, False))
+                line = '   ' + part
+        lines.append((line, False))
+    return lines
+
+
+def text_cells(text):
+    return sum(max(0, _libc.wcwidth(char)) for char in screen_text(text))
 
 
 _libc = ctypes.CDLL(ctypes.util.find_library("c") or None)
@@ -780,6 +899,41 @@ def fit_screen(text, width):
     return ''.join(result) + '…'
 
 
+class TerminalLost(Exception):
+    """The controlling terminal hung up or stopped delivering input."""
+
+
+# get_wch reports a timeout and a dead terminal with the same curses.error.
+# A timeout takes the full input timeout (about 1 s); a hung-up terminal
+# fails at once, so a run of instant failures means nobody can type again.
+_INSTANT_FAILURE = 0.2
+_FAILURE_LIMIT = 20
+_input_failures = [0]
+
+
+def read_key(win):
+    """Return the next key, or None on an input timeout. Raise TerminalLost
+    instead of spinning when input keeps failing instantly."""
+    import curses
+    started = time.monotonic()
+    try:
+        key = win.get_wch()
+    except curses.error:
+        if time.monotonic() - started < _INSTANT_FAILURE:
+            _input_failures[0] += 1
+            if _input_failures[0] >= _FAILURE_LIMIT:
+                raise TerminalLost()
+        else:
+            _input_failures[0] = 0
+        return None
+    _input_failures[0] = 0
+    return key
+
+
+def _hang_up(signum, frame):
+    raise TerminalLost()
+
+
 def search_text(value):
     return ' '.join(unicodedata.normalize('NFKC', value).casefold().split())
 
@@ -809,51 +963,62 @@ def pad_screen(text, width):
     return text + ' ' * max(0, width - sum(max(0, _libc.wcwidth(char)) for char in text))
 
 
-def person_columns(width):
-    available = width - 8
-    name = min(32, available // 3)
+SERVICES = ('Telegram', 'WhatsApp')
+NAME_MIN, NAME_MAX = 12, 60   # name column cells; it grows to 30% of the width
+
+
+def list_layout(contacts, width, now):
+    """('table', (name, telegram, whatsapp)) when every status value fits
+    its column whole, else ('cards', None). The name column takes about 30%
+    (at most NAME_MAX cells, less when status values need the room) and the
+    two services split the rest equally."""
+    need = max([len('TELEGRAM')] + [text_cells(status_label(service_contact(person, service), now))
+                                    for person in contacts for service in SERVICES])
+    available = width - 8   # '  ' + ' │ ' + ' │ '
+    name = min(NAME_MAX, width * 3 // 10)
+    if (available - name) // 2 < need:
+        name = max(NAME_MIN, available - 2 * need)
     telegram = (available - name) // 2
-    return name, telegram, available - name - telegram
+    if name < NAME_MIN or telegram < need:
+        return ('cards', None)
+    return ('table', (name, telegram, available - name - telegram))
 
 
-def current_heading(width):
-    if width < 44:
-        return ' CONTACT · TG / WA'
+def card_prefix(service, width):
+    """Full service names when a whole 30-cell value still fits beside them."""
+    if width >= 14 + LABEL_CELLS:
+        return '    ' + service.ljust(10)
+    return '    ' + ('TG ' if service == 'Telegram' else 'WA ')
+
+
+def current_heading(width, layout):
+    if layout[0] == 'cards':
+        return ' CONTACT · TELEGRAM / WHATSAPP' if width >= 14 + LABEL_CELLS else ' CONTACT · TG / WA'
     return '  ' + ' │ '.join(pad_screen(label, size) for label, size in
-                            zip(('CONTACT', 'TELEGRAM', 'WHATSAPP'), person_columns(width)))
+                            zip(('CONTACT', 'TELEGRAM', 'WHATSAPP'), layout[1]))
 
 
 def service_summary(person, service, now, width):
-    item = service_contact(person, service)
-    if item is None:
-        return '—'
-    state, seen, age = current_fields(item, now)
-    if state == 'Offline':
-        text = 'Seen ' + seen
-    elif state == 'Offline (old)':
-        text = 'Old · ' + seen
-    elif state in ('Unavailable', 'No report'):
-        return state
-    else:
-        text = state + ' · ' + age
-    if width >= 36 and state.startswith('Offline'):
-        text += ' · ' + age
-    return text
+    return status_label(service_contact(person, service), now, min(width, LABEL_CELLS))
 
 
-def current_lines(contacts, width, now):
+def current_lines(contacts, width, now, layout=None):
+    """Display lines (text, person key, kind): one table row per person, or a
+    three-line card per person when the table would cut status values."""
+    layout = layout or list_layout(contacts, width, now)
     lines = []
     for person in contacts:
-        if width >= 44:
-            sizes = person_columns(width)
+        if layout[0] == 'table':
+            sizes = layout[1]
             values = (person['name'], service_summary(person, 'Telegram', now, sizes[1]),
                       service_summary(person, 'WhatsApp', now, sizes[2]))
             text = '  ' + ' │ '.join(pad_screen(value, size) for value, size in zip(values, sizes))
             lines.append((text, person['key'], 'person'))
         else:
-            lines.append(('  ' + person['name'], person['key'], 'person'))
-            for service, label in [('Telegram', 'TG'), ('WhatsApp', 'WA')]:
-                text = '    ' + label + ' ' + service_summary(person, service, now, width - 7)
+            lines.append(('  ' + fit_screen(person['name'], width - 2), person['key'], 'person'))
+            for service in SERVICES:
+                prefix = card_prefix(service, width)
+                text = prefix + service_summary(person, service, now, width - len(prefix))
                 lines.append((text, person['key'], 'person'))
     return lines
 
@@ -863,12 +1028,13 @@ def print_current(args):
     rows = current_rows(current_people(args), args.pattern, 'All')
     print('NCHAT  ·  Latest reported status')
     print('Local cache  ·  ' + datetime.datetime.now().astimezone().strftime('%d %b %Y %H:%M %Z'))
-    print('Reports older than 5 minutes are labelled old or unconfirmed.\n')
+    print('Reports older than 5 minutes: online ones read "Was online", others are marked stale.\n')
     if not rows:
         print('No contacts match.' if args.pattern else 'No status reports available yet.')
         return
-    print(current_heading(100))
-    for text, _, _ in current_lines(rows, 100, now):
+    layout = list_layout(rows, 100, now)
+    print(current_heading(100, layout))
+    for text, _, _ in current_lines(rows, 100, now, layout):
         print(fit_screen(text, 100))
 
 
@@ -985,7 +1151,8 @@ def interval_lines(interval, width, now):
     date = start_date.strftime('%d %b %Y')
     start = short_time(interval['start_ts'], now) if interval['start_ts'] else 'Unknown'
     prefix = '* ' if interval['end_kind'] == 'last_seen' else '  '
-    end, end_date = 'Not recorded', None
+    # An open run has had no offline report yet; never call it ongoing.
+    end, end_date = ('No end observed' if interval['end_kind'] == 'open' else 'End unknown'), None
     if interval['end_kind'] in ('exact', 'last_seen'):
         end = short_time(interval['end_ts'], now)
         end_date = datetime.datetime.fromtimestamp(interval['end_ts'] / 1000).astimezone()
@@ -1007,13 +1174,145 @@ def interval_lines(interval, width, now):
             fit_screen('  ' + duration, width)]
 
 
+def footer_lines(items, width, limit=2):
+    """Pack footer items, in order, into at most `limit` lines of `width`
+    cells. items are (text, rank): rank 0 is always kept; higher ranks are
+    dropped first until the rest fits."""
+    items = list(items)
+    while True:
+        lines, line = [], ''
+        for text, _ in items:
+            candidate = (line + ' · ' + text) if line else ' ' + text
+            if line and text_cells(candidate) > width:
+                lines.append(line)
+                candidate = ' ' + text
+            line = candidate
+        lines.append(line)
+        optional = [index for index, (_, rank) in enumerate(items) if rank]
+        if (len(lines) <= limit and all(text_cells(value) <= width for value in lines)) or not optional:
+            return lines[:limit]
+        drop = max(optional, key=lambda index: (items[index][1], index))
+        del items[drop]
+
+
+def put_footer(put, height, lines, rows=2):
+    """Bottom-anchored footer in a fixed band of `rows` lines."""
+    for offset, text in enumerate(lines[-rows:]):
+        put(height - min(rows, len(lines)) + offset, text)
+
+
+HELP = (
+    ('STATUS LABELS', (
+        ('', 'Each value is the latest report nchat recorded, not live presence. '
+             'A report is fresh for 5 minutes.'),
+        ('Reported online · 2m ago', 'Online in a report at most 5 minutes old'),
+        ('Was online · 18m ago', 'Online in an older report; they may have left since'),
+        ('Last seen today 00:51', "Offline; the platform's own last-seen time"),
+        ('Seen recently', "Telegram's coarse last seen; also Within a week, Within a month"),
+        ('… · stale', 'An offline or coarse report more than 5 minutes old'),
+        ('Clock mismatch', "The report time is ahead of this computer's clock"),
+        ('Unavailable', 'Hidden by privacy settings, or no last-seen data'),
+        ('No report', 'A linked account with no reports yet'),
+        ('—', 'No account on this service'),
+        ('Checked 1m ago', 'Details panel: when nchat last polled that account'),
+    )),
+    ('HISTORY', (
+        ('* · ~', 'Last-seen report with no observed start · estimated duration'),
+        ('No end observed', 'Online at the latest report; no offline report since'),
+        ('End unknown', 'The end was lost: hidden, a gap in polling or a clock change'),
+    )),
+    ('KEYS', (
+        ('↑↓ j k · PgUp/PgDn · g G', 'Move · page · first or last'),
+        ('/ · Ctrl+F · f', 'Find a name or number; Enter applies, Esc cancels'),
+        ('Tab · Esc', 'Service: All → Telegram → WhatsApp · Esc clears search and service'),
+        ('Enter · r', 'Online history of the selected person · refresh now'),
+        ('m · u', 'Link to the same person on the other service · unlink links you made'),
+        ('F1 · ? · q', 'This help · quit (Back in history and the link picker)'),
+    )),
+)
+
+
+def help_lines(width):
+    """(text, bold) lines of the help overlay, wrapped to width cells."""
+    lines = [(' HELP · nchat-presence', True)]
+    term_width = 26 if width >= 70 else 0
+    for heading, entries in HELP:
+        lines += [('', False), (' ' + heading, True)]
+        for term, text in entries:
+            if not term:
+                lines += [('  ' + part, False) for part in textwrap.wrap(text, max(10, width - 3))]
+            elif term_width:
+                parts = textwrap.wrap(text, max(10, width - term_width - 4))
+                lines.append(('  ' + pad_screen(term, term_width) + ' ' + parts[0], False))
+                lines += [(' ' * (term_width + 3) + part, False) for part in parts[1:]]
+            else:
+                lines += [('  ' + part, False) for part in textwrap.wrap(term, max(10, width - 3))]
+                lines += [('    ' + part, False) for part in textwrap.wrap(text, max(10, width - 5))]
+    return lines
+
+
+def is_help_key(key, typing=False):
+    """F1 always opens help; ? only outside text entry."""
+    import curses
+    return key == curses.KEY_F1 or (key == '?' and not typing)
+
+
+def show_help(win):
+    """One-screen guide to keys and labels. Esc, q, F1 or ? closes it."""
+    import curses
+    scroll = 0
+    while True:
+        height, width = win.getmaxyx()
+        lines = help_lines(width - 1)
+        body = max(1, height - 1)
+        scroll = max(0, min(scroll, len(lines) - body))
+        win.erase()
+
+        def put(y, text, attribute=0):
+            if 0 <= y < height and width > 1:
+                try:
+                    win.addstr(y, 0, fit_screen(text, width - 1), attribute)
+                except curses.error:
+                    pass
+
+        tiny = height < 6 or width < 26
+        if tiny:
+            put(0, first_fit(['Esc Close · Enlarge terminal', 'Esc Close · Too small', 'Esc Close'], width - 1))
+        else:
+            for y, (text, bold) in enumerate(lines[scroll:scroll + body]):
+                put(y, text, curses.A_BOLD if bold else 0)
+            more = len(lines) > body
+            put_footer(put, height, footer_lines(
+                [('↑↓ Scroll', 1)] * more + [('Esc Close', 0)], width - 1, 1), 1)
+        win.refresh()
+        key = read_key(win)
+        if key is None or key == curses.KEY_RESIZE:
+            continue
+        if key in ('\x1b', 'q', 'Q', '?', '\x03', curses.KEY_F1):
+            return
+        if tiny:
+            continue
+        if key in (curses.KEY_DOWN, 'j'):
+            scroll += 1
+        elif key in (curses.KEY_UP, 'k'):
+            scroll = max(0, scroll - 1)
+        elif key in (curses.KEY_NPAGE, ' '):
+            scroll += body
+        elif key == curses.KEY_PPAGE:
+            scroll = max(0, scroll - body)
+        elif key in ('g', curses.KEY_HOME):
+            scroll = 0
+        elif key in ('G', curses.KEY_END):
+            scroll = len(lines)
+
+
 def browse_person(win, args, person):
     import curses
 
     win.timeout(1000)
     intervals, scroll = [], 0
     loaded_at, loaded_revision = None, None
-    next_check, refresh_requested, refresh_error = 0, True, False
+    next_check, refresh_requested, refresh_error, skipped = 0, True, False, False
 
     def put(y, text, attribute=0):
         if 0 <= y < height and width > 1:
@@ -1029,7 +1328,7 @@ def browse_person(win, args, person):
                 revision = presence_revision(args)
                 if refresh_requested or revision != loaded_revision:
                     anchor = intervals[scroll] if 0 < scroll < len(intervals) else None
-                    with contextlib.redirect_stderr(io.StringIO()) as errors:
+                    with collected_warnings() as kinds:
                         updated = person_intervals(person, args)
                     intervals = updated
                     if anchor:
@@ -1037,7 +1336,10 @@ def browse_person(win, args, person):
                                        if (item['service'], item['start_ts'] or item['end_ts']) ==
                                        (anchor['service'], anchor['start_ts'] or anchor['end_ts'])), scroll)
                     loaded_at = datetime.datetime.now().astimezone()
-                    refresh_error = bool(errors.getvalue())
+                    # Malformed lines stay malformed until the file changes;
+                    # only read failures are worth retrying every second.
+                    refresh_error = 'read' in kinds
+                    skipped = 'skipped' in kinds
                     loaded_revision = None if refresh_error else revision
             except (OSError, SystemExit):
                 refresh_error = True
@@ -1050,10 +1352,18 @@ def browse_person(win, args, person):
         scroll = max(0, min(scroll, max(0, len(intervals) - page)))
         win.erase()
         put(0, ' ' + history_header(person, now, width - 2), curses.A_BOLD)
-        put(1, ' Online periods and last-seen reports · newest first')
-        put(2, ' Could not read some records · retrying automatically' if refresh_error else
-            ' Local times · Live · updated ' + (loaded_at.strftime('%H:%M:%S %Z') if loaded_at else '—'),
-            curses.A_DIM)
+        put(1, first_fit([' Online periods and last-seen reports · newest first',
+                          ' Online periods · newest first'], width - 1))
+        clock = loaded_at.strftime('%H:%M:%S') if loaded_at else '—'
+        zone = loaded_at.strftime(' %Z') if loaded_at else ''
+        extra = ' · Some records were skipped' if skipped else ''
+        if refresh_error:
+            status = [' Could not read some records · retrying automatically', ' Could not read records · retrying']
+        else:
+            status = [' Local times · Auto-refresh · updated ' + clock + zone + extra,
+                      ' Auto-refresh · updated ' + clock + zone + extra,
+                      ' Auto-refresh · ' + clock + extra] + [' Some records were skipped'] * bool(skipped)
+        put(2, first_fit(status, width - 1), curses.A_DIM)
         if row_height == 1:
             put(4, '  ' + ' │ '.join(pad_screen(value, size) for value, size in
                                      zip(('DATE', 'START', 'END', 'DURATION', 'SERVICE'),
@@ -1070,22 +1380,24 @@ def browse_person(win, args, person):
         put(height - 4, ' ' + str(first) + '–' + str(last) + ' of ' + str(len(intervals)) + ' entries', curses.A_DIM)
         put(height - 3, ' * = last-seen report · ~ = estimated duration' if width >= 54
             else ' * Last seen · ~ estimated', curses.A_DIM)
-        put(height - 2, ' ↑↓/j k Scroll  PgUp/PgDn Page  g/G Ends  r Refresh' if width >= 54
-            else ' ↑↓ Scroll · r Refresh')
-        put(height - 1, ' q/Esc Back to contacts')
-        if height < 12 or width < 26:
+        put_footer(put, height, footer_lines(
+            [('↑↓ Scroll', 1), ('PgUp/PgDn Page', 3), ('g/G Ends', 4), ('r Refresh', 2),
+             ('F1 Help', 0), ('q/Esc Back', 0)], width - 1))
+        tiny = height < 12 or width < 26
+        if tiny:
             win.erase()
-            put(0, 'q Back · Enlarge terminal')
+            put(0, first_fit(['q Back · Enlarge terminal', 'q Back · Too small', 'q Back'], width - 1))
         win.refresh()
-        try:
-            key = win.get_wch()
-        except curses.error:
-            continue
-        if key == curses.KEY_RESIZE:
+        key = read_key(win)
+        if key is None or key == curses.KEY_RESIZE:
             continue
         if key in ('q', 'Q', '\x1b', '\x03'):
             return
-        if key in ('r', 'R'):
+        if tiny:
+            continue  # Only resize and Back work until the view fits.
+        if is_help_key(key):
+            show_help(win)
+        elif key in ('r', 'R'):
             refresh_requested = True
         elif key in (curses.KEY_DOWN, 'j'):
             scroll += 1
@@ -1099,57 +1411,117 @@ def browse_person(win, args, person):
             scroll = max(0, len(intervals) - page)
 
 
+def name_key(value):
+    """Comparable name: case, width and punctuation folded ('Alex E.' → 'alex e')."""
+    return ' '.join(''.join(char if char.isalnum() else ' ' for char in search_text(value)).split())
+
+
+def name_rank(names, wanted):
+    """0 when a name equals a wanted name, 1 when one starts the other, 2 when
+    one contains the other (shorter side at least 3 characters), else 3."""
+    best = 3
+    for name in filter(None, map(name_key, names)):
+        for target in filter(None, map(name_key, wanted)):
+            short, long = sorted((name, target), key=len)
+            if name == target:
+                return 0
+            if len(short) >= 3 and long.startswith(short):
+                best = min(best, 1)
+            elif len(short) >= 3 and short in long:
+                best = min(best, 2)
+    return best
+
+
+def query_rank(names, query):
+    """0 when a name starts with the typed text, 1 when a word does, else 2."""
+    query = name_key(query)
+    if not query:
+        return 0
+    keys = [name_key(name) for name in names]
+    if any(key.startswith(query) for key in keys):
+        return 0
+    if any((' ' + key).find(' ' + query) >= 0 for key in keys):
+        return 1
+    return 2
+
+
 def pick_person_link(win, source, people):
     import curses
     services = {item['service'] for item in source['members']}
+    other = sorted({'Telegram', 'WhatsApp'} - services)
     candidates = []
     for person in people:
         if services.intersection(item['service'] for item in person['members']):
             continue
-        members = [item for item in person['members'] if item['service'] in {'Telegram', 'WhatsApp'} - services]
+        members = [item for item in person['members'] if item['service'] in other]
         if members:
             preferred = max(members, key=lambda item: (item['named'], len(item['name'].split()), len(item['name'])))
             candidates.append(dict(person, name=preferred['name'], members=members,
                                    key=tuple(item['key'] for item in members)))
-    names = {search_text(item['name']) for item in source['members']}
-    candidates.sort(key=lambda person: (not any(search_text(item['name']) in names
-                                               for item in person['members']), person['name'].casefold()))
+    wanted = [item['name'] for item in source['members'] if item.get('named', True)]
+    names_of = lambda person: [person['name']] + [item['name'] for item in person['members'] if item.get('named', True)]
+    suggested = {person['key']: name_rank(names_of(person), wanted) for person in candidates}
+    # Raw IDs only where two candidates would otherwise look the same.
+    seen_names = collections.Counter(name_key(person['name']) for person in candidates)
     query, selected, top = '', 0, 0
     while True:
         height, width = win.getmaxyx()
-        rows = current_rows(candidates, query, 'All')
+        rows = sorted(current_rows(candidates, query, 'All'),
+                      key=lambda person: (query_rank(names_of(person), query), suggested[person['key']],
+                                          person['name'].casefold(), person['key']))
         selected = min(selected, max(0, len(rows) - 1))
         page = max(1, height - 6)
         top = max(0, min(top, selected, max(0, len(rows) - page)))
         if selected >= top + page:
             top = selected - page + 1
         win.erase()
-        content = [(0, 'Link ' + source['name'], curses.A_BOLD),
-                   (1, 'Choose the same person on the other service', 0),
-                   (2, 'Search name/number  ' + query + '_', curses.A_REVERSE)]
+        content = [(0, [('Link ' + source['name'] + ' (' + ', '.join(sorted(services)) + ')', curses.A_BOLD)]),
+                   (1, [(first_fit(['Choose the same person on ' + ' or '.join(other) + ' · likely names first',
+                                    'Choose the same person on ' + ' or '.join(other)], width - 1), 0)]),
+                   (2, [('Search name/number  ' + query + '_', curses.A_REVERSE)])]
         for index, person in enumerate(rows[top:top + page], top):
             item = person['members'][0]
-            content.append((4 + index - top, person['name'] + ' · ' + item['identifier'],
-                            curses.A_REVERSE if index == selected else 0))
+            chosen = curses.A_REVERSE if index == selected else 0
+            segments = [(('› ' if chosen else '  ') + item['service'] + ' · ' + person['name'], chosen)]
+            if seen_names[name_key(person['name'])] > 1:
+                segments.append(('  ' + item['identifier'], chosen | curses.A_DIM))
+            content.append((4 + index - top, segments))
         if not rows:
-            content.append((4, 'No unpaired match. Esc cancels.', 0))
-        content.extend([(height - 2, '↑↓ Choose  Enter Link', 0),
-                        (height - 1, 'Type to search  Esc Cancel', 0)])
-        for y, text, attribute in content:
-            if 0 <= y < height and width > 1:
+            content.append((4, [('No unpaired match. Esc cancels.', 0)]))
+        footer = footer_lines([('↑↓ Choose', 1), ('Enter Link', 1), ('Type to search', 2),
+                               ('F1 Help', 0), ('Esc Back', 0)], width - 1)
+        content.extend((height - len(footer) + offset, [(text.lstrip(), 0)])
+                       for offset, text in enumerate(footer))
+        for y, segments in content:
+            x = 0
+            for text, attribute in segments:
+                text = fit_screen(text, width - 1 - x)
+                if 0 <= y < height and text:
+                    try:
+                        win.addstr(y, x, text, attribute)
+                    except curses.error:
+                        pass
+                x += text_cells(text)
+        tiny = height < 8 or width < 26
+        if tiny:
+            win.erase()
+            if width > 1:
                 try:
-                    win.addstr(y, 0, fit_screen(text, width - 1), attribute)
+                    win.addstr(0, 0, fit_screen(first_fit(['Esc Back · Enlarge terminal', 'Esc Back · Too small',
+                                                           'Esc Back'], width - 1), width - 1), 0)
                 except curses.error:
                     pass
         win.refresh()
-        try:
-            key = win.get_wch()
-        except curses.error:
-            continue
-        if key == curses.KEY_RESIZE:
+        key = read_key(win)
+        if key is None or key == curses.KEY_RESIZE:
             continue
         if key in ('\x1b', '\x03'):
             return None
+        if tiny:
+            continue  # Only resize and Back work until the picker fits.
+        if is_help_key(key, typing=True):
+            show_help(win)
+            continue
         elif key in ('\n', '\r', curses.KEY_ENTER) and rows:
             return rows[selected]
         elif key == curses.KEY_DOWN:
@@ -1174,6 +1546,49 @@ def pick_person_link(win, source, people):
             selected, top = 0, 0
 
 
+IDLE_NOTE = 'Reported status, not live presence · F1 explains the labels'
+IDLE_NOTE_SHORT = 'Reported, not live · F1 Help'
+NOTE_MIN_SECONDS = 3.0   # an action note survives refreshes and keys this long
+NOTE_MAX_SECONDS = 8.0   # and then clears by itself
+
+
+class Notes:
+    """The note line: a status that tracks the latest refresh, overlaid by
+    short action notes. An action note is readable for NOTE_MIN_SECONDS
+    whatever refreshes happen; after that the next key or NOTE_MAX_SECONDS
+    clears it, so it never describes an action long past."""
+
+    def __init__(self, status):
+        self.status, self.text, self.shown_at = status, None, 0.0
+
+    def say(self, text):
+        self.text, self.shown_at = text, time.monotonic()
+
+    def key_pressed(self):
+        if self.text and time.monotonic() - self.shown_at >= NOTE_MIN_SECONDS:
+            self.text = None
+
+    def current(self):
+        if self.text and time.monotonic() - self.shown_at >= NOTE_MAX_SECONDS:
+            self.text = None
+        return self.text or self.status
+
+
+def refresh_status(kinds):
+    if 'read' in kinds:
+        return 'Some cache records could not be read · retrying automatically'
+    parts = []
+    if 'skipped' in kinds:
+        parts.append('Some records were skipped')
+    if 'links' in kinds:
+        parts.append('Saved links unreadable · showing automatic matches')
+    return ' · '.join(parts) or IDLE_NOTE
+
+
+def people_count(count):
+    return '1 person' if count == 1 else '%d people' % count
+
+
 def browse_current(win, args):
     import curses
     if hasattr(curses, 'set_escdelay') and 'ESCDELAY' not in os.environ:
@@ -1186,43 +1601,46 @@ def browse_current(win, args):
     win.timeout(1000)
     contacts = []
     query, service, searching, selection, top = args.pattern, 'All', False, 0, 0
+    applied_query = query
     loaded_at, loaded_revision = None, None
     next_check, refresh_requested = 0, True
-    note = 'Live updates · m links contacts · u removes manual links'
+    notes = Notes(IDLE_NOTE)
     while True:
         if refresh_requested or time.monotonic() >= next_check:
             next_check = time.monotonic() + 1
-            errors = io.StringIO()
             try:
                 revision = presence_revision(args)
                 if refresh_requested or revision != loaded_revision:
                     previous = current_rows(contacts, query, service)
                     anchor = previous[min(selection, len(previous) - 1)]['key'] if previous else None
-                    with contextlib.redirect_stderr(errors):
+                    with collected_warnings() as kinds:
                         updated = current_people(args)
                     contacts = updated
                     visible = current_rows(contacts, query, service)
                     selection = next((i for i, item in enumerate(visible)
                                       if anchor and set(anchor).intersection(item['key'])), 0)
                     loaded_at = datetime.datetime.now().astimezone()
-                    if errors.getvalue():
-                        loaded_revision = None
-                        note = 'Some cache records could not be read · retrying automatically'
-                    else:
-                        loaded_revision = revision
-                        note = 'Live updates · m links contacts · u removes manual links'
+                    # Retry read failures every second; skipped records and
+                    # unreadable links stay until their files change.
+                    loaded_revision = None if 'read' in kinds else revision
+                    notes.status = refresh_status(kinds)
             except (OSError, SystemExit):
                 loaded_revision = None
-                note = 'Could not refresh the cache · retrying automatically · r retries now'
+                notes.status = 'Could not refresh the cache · retrying automatically · r retries now'
             refresh_requested = False
         rows = current_rows(contacts, query, service)
         selection = min(selection, max(0, len(rows) - 1))
         selected = rows[selection]['key'] if rows else None
         height, width = win.getmaxyx()
         now = int(time.time() * 1000)
-        lines = current_lines(rows, max(1, width - 1), now)
-        row_height = 3 if width < 45 else 1
-        page = max(row_height, (height - 10) // row_height * row_height)
+        layout = list_layout(rows, max(1, width - 1), now)
+        lines = current_lines(rows, max(1, width - 1), now, layout)
+        row_height = 1 if layout[0] == 'table' else 3
+        panel = panel_lines(rows[selection], now, width - 1) if rows else []
+        # Rows 0-3 header; then the list, a blank line and the panel; the
+        # note and a 2-line footer band stay anchored at the bottom.
+        room = height - 4 - (1 + len(panel)) * bool(panel) - 3
+        page = max(row_height, room // row_height * row_height)
         selected_line = next((i for i, line in enumerate(lines) if line[1] == selected), 0)
         if selected_line < top:
             top = max(0, selected_line - 1)
@@ -1240,14 +1658,28 @@ def browse_current(win, args):
                 except curses.error:
                     pass  # A terminal resize can race drawing.
 
-        put(0, ' NCHAT  /  Latest status', curses.A_BOLD)
-        put(1, ' Live · updated ' + (loaded_at.strftime('%H:%M:%S %Z') if loaded_at else '—') + ' · ' + str(len(rows)) + ' people · >5m = old')
-        label = 'SEARCH name/number  ' + query + '_' if searching else (
-            ('ALL PEOPLE' if service == 'All' else 'WITH ' + service.upper()) + ' · ' +
-            ('Find ' + query if query else '/ or Ctrl+F to search names/numbers'))
+        put(0, ' NCHAT  /  Latest reported status', curses.A_BOLD)
+        clock = loaded_at.strftime('%H:%M:%S') if loaded_at else '—'
+        zone = loaded_at.strftime(' %Z') if loaded_at else ''
+        count = people_count(len(rows))
+        put(1, first_fit([' Auto-refresh · updated %s%s · %s · >5 min old = stale' % (clock, zone, count),
+                          ' Auto-refresh · updated %s%s · %s' % (clock, zone, count),
+                          ' Auto-refresh · %s · %s' % (clock, count),
+                          ' Auto-refresh · ' + count], width - 1))
+        scope = 'ALL PEOPLE' if service == 'All' else 'WITH ' + service.upper()
+        if searching:
+            label = 'SEARCH name/number  ' + query + '_'
+            if text_cells(' ' + label) > width - 1:
+                label = 'SEARCH ' + query + '_'
+        elif query:
+            label = scope + ' · Find ' + query
+        else:
+            label = first_fit([scope + ' · / or Ctrl+F to search names/numbers', scope + ' · / to search', scope],
+                              width - 2)
         put(2, ' ' + label, curses.A_REVERSE)
-        put(3, current_heading(width - 1), curses.A_BOLD)
-        for i, (text, key, _) in enumerate(lines[top:top + page]):
+        put(3, current_heading(width - 1, layout), curses.A_BOLD)
+        shown = lines[top:top + page]
+        for i, (text, key, _) in enumerate(shown):
             attribute = 0
             if key is not None and key == selected:
                 attribute |= curses.A_REVERSE
@@ -1256,38 +1688,36 @@ def browse_current(win, args):
             put(4 + i, text, attribute)
         if not rows:
             put(5, ' No contacts match. Esc clears search; Tab changes service.' if query or service != 'All' else ' No status reports available yet.')
-        if rows and height >= 12:
-            person = rows[selection]
-            match = 'Linked by you' if person['manual'] else 'Phone/account match' if len(person['members']) > 1 else 'Single service'
-            put(height - 6, ' ' + person['name'] + ' · ' + match, curses.A_BOLD)
-            for offset, platform in enumerate(('Telegram', 'WhatsApp')):
-                item = service_contact(person, platform)
-                detail = platform + ' — no contact in this view'
-                if item:
-                    state, seen, age = current_fields(item, now)
-                    detail = platform + ' ' + item['identifier'] + ' · ' + state + ' · seen ' + seen + ' · report ' + age
-                    if width >= 120 and item['record']:
-                        detail += ' · ' + readable_report(item['record']['ts'])
-                    others = sum(value['service'] == platform for value in person['members']) - 1
-                    if others:
-                        detail += ' · +' + str(others) + ' accounts'
-                put(height - 5 + offset, ' ' + detail)
-        put(height - 3, ' ' + note, curses.A_DIM)
-        if width < 72:
-            put(height - 2, ' / Find name/number  Enter History')
-            put(height - 1, ' q Quit  r Refresh  m Link  u Unlink')
+        for offset, (text, bold) in enumerate(panel):
+            # Directly under the last row, after one blank line.
+            put(4 + len(shown) + 1 + offset, text, curses.A_BOLD if bold else 0)
+        note = notes.current()
+        if note == IDLE_NOTE and text_cells(' ' + note) > width - 1:
+            note = IDLE_NOTE_SHORT
+        if searching:
+            items = [('Enter Apply', 0), ('Esc Cancel', 0), ('↑↓ Move', 2), ('F1 Help', 0)]
         else:
-            put(height - 2, ' / Ctrl+F Find name/number  Tab Filter  Enter History')
-            put(height - 1, ' q Quit  Esc Clear  r Refresh  m Link  u Unlink  PgUp/PgDn Page  g/G Ends')
-        if height < (13 if width < 45 else 12) or width < 26:
+            items = [('Enter History', 1), ('/ Find', 1), ('Tab Service', 3), ('m Link', 2), ('u Unlink', 2),
+                     ('r Refresh', 5)] + [('Esc Clear', 4)] * bool(query or service != 'All') + [
+                     ('PgUp/PgDn Page', 6), ('g/G Ends', 7), ('F1 Help', 0), ('q Quit', 0)]
+        footer = footer_lines(items, width - 1)
+        put(height - len(footer) - 1, ' ' + note, curses.A_DIM)   # directly above the footer
+        put_footer(put, height, footer)
+        tiny = room < row_height or width < 26
+        if tiny:
             win.erase()
-            put(0, 'q Quit · Enlarge terminal')
+            put(0, first_fit(['q Quit · Enlarge terminal', 'q Quit · Too small', 'q Quit'], width - 1))
         win.refresh()
-        try:
-            key = win.get_wch()
-        except curses.error:
+        key = read_key(win)
+        if key is None or key == curses.KEY_RESIZE:
             continue
-        if key == curses.KEY_RESIZE:
+        if tiny:
+            if key in ('q', 'Q', '\x03'):
+                return
+            continue  # Only resize and quit work until the list fits.
+        notes.key_pressed()
+        if is_help_key(key, typing=searching):
+            show_help(win)
             continue
         if searching:
             if key in (curses.KEY_DOWN, curses.KEY_UP, curses.KEY_NPAGE, curses.KEY_PPAGE):
@@ -1296,7 +1726,7 @@ def browse_current(win, args):
                 searching = False
                 continue
             elif key in ('\x1b', '\x03'):
-                query, searching = '', False
+                query, searching = applied_query, False
                 selection, top = 0, 0
                 continue
             elif key in ('\x7f', '\b', curses.KEY_BACKSPACE):
@@ -1322,13 +1752,14 @@ def browse_current(win, args):
         elif key in ('G', curses.KEY_END):
             selection = max(0, len(rows) - 1)
         elif key == '\t':
-            services = ['All', 'WhatsApp', 'Telegram']
+            services = ['All', 'Telegram', 'WhatsApp']  # the column order
             service = services[(services.index(service) + 1) % len(services)]
             selection, top = 0, 0
         elif key in ('\n', '\r', curses.KEY_ENTER) and rows:
             browse_person(win, args, rows[selection])
             continue
         elif key in ('/', '\x06', 'f'):
+            applied_query = query
             searching = True
         elif key == '\x1b':
             query, service, selection, top = '', 'All', 0, 0
@@ -1337,30 +1768,30 @@ def browse_current(win, args):
             try:
                 if key == 'm':
                     if all(service_contact(person, value) for value in ('Telegram', 'WhatsApp')):
-                        note = 'Already paired · u unlinks the match first'
+                        notes.say('Already paired · u unlinks the match first')
                         continue
                     with contextlib.redirect_stderr(io.StringIO()):
                         candidates = current_people(args, include_cached=True)
                     target = pick_person_link(win, person, candidates)
                     if target is None:
-                        note = 'Link cancelled'
+                        notes.say('Link cancelled')
                         continue
                     save_contact_link(args, pair=(person['members'][0]['key'], target['members'][0]['key']))
-                    note = 'Contacts linked locally'
+                    notes.say('Contacts linked locally')
                 else:
                     if not person['manual']:
-                        note = 'This row has no manual links to remove'
+                        notes.say('This row has no manual links to remove')
                         continue
                     save_contact_link(args, remove=person['key'])
-                    note = 'Manual links removed'
+                    notes.say('Manual links removed')
                 contacts = current_people(args)
                 visible = current_rows(contacts, query, service)
                 anchor = person['members'][0]['key']
                 selection = next((i for i, value in enumerate(visible) if anchor in value['key']), 0)
             except ValueError as error:
-                note = clean(str(error))
+                notes.say(clean(str(error)))
             except OSError:
-                note = 'Could not save the local link. Check preferences and permissions.'
+                notes.say('Could not save the local link. Check preferences and permissions.')
         elif key in ('r', 'R'):
             refresh_requested = True
 
@@ -1370,12 +1801,51 @@ def cmd_current(args):
         print_current(args)
     else:
         import curses
+        # Exit even when SIGHUP was ignored by whatever launched the viewer.
+        signal.signal(signal.SIGHUP, _hang_up)
         try:
-            curses.wrapper(browse_current, args)
+            run_screen(browse_current, args)
         except KeyboardInterrupt:
             return
+        except TerminalLost:
+            terminal_gone()
         except curses.error:
             sys.exit('This terminal could not open the status screen. Use nchat-presence current --plain.')
+
+
+def run_screen(function, *args):
+    """curses.wrapper without start_color(): the viewer uses no colour, so
+    the terminal keeps its own foreground and background (wrapper's
+    start_color would paint every cell white on black)."""
+    import curses
+    stdscr = curses.initscr()
+    try:
+        curses.noecho()
+        curses.cbreak()
+        stdscr.keypad(True)
+        return function(stdscr, *args)
+    finally:
+        # A vanished terminal can fail at any step. Restore everything that
+        # still works and let any exception from the viewer propagate.
+        with contextlib.suppress(curses.error):
+            stdscr.keypad(False)
+        with contextlib.suppress(curses.error):
+            curses.echo()
+        with contextlib.suppress(curses.error):
+            curses.nocbreak()
+        with contextlib.suppress(curses.error):
+            curses.endwin()
+
+
+def terminal_gone():
+    """Leave quietly: the terminal can no longer show messages."""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.flush()
+        except (OSError, ValueError):
+            pass
+    devnull = open(os.devnull, 'w')
+    sys.stdout = sys.stderr = devnull
 
 
 def cmd_show(args):
@@ -1594,16 +2064,35 @@ def self_test():
             cmd_list(args)
         check("Masked Name" not in output.getvalue(), "masked phone digits never resolve a JID")
 
-        # Time filters: markers respect bounds too. Everything predates 23:00.
+        # Time filters: markers respect bounds too. Fixture records run from
+        # 22:13:20 to 23:03:20 UTC on 14 Nov 2023; give the bounds an explicit
+        # offset so the result is the same in every local timezone.
         args.pattern = "61234"
-        args.since = "2023-11-14 23:00"
+        args.since = "2023-11-14 23:04+00:00"
         try:
             with contextlib.redirect_stdout(io.StringIO()):
                 cmd_show(args)
             check(False, "since filter must exclude older records")
         except SystemExit as exc:
             check(exc.code != 0, "since filter applies")
+        # The same instant written in +08 must select the same records.
+        for since in ("2023-11-14 22:35+00:00", "2023-11-15 06:35+08:00"):
+            args.since = since
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                cmd_show(args)
+            check(fmt(1700001500000) in output.getvalue()
+                  and fmt(1700000000000) not in output.getvalue(),
+                  "since filter keeps later records and drops earlier ones (%s)" % since)
         args.since = None
+        args.until = "2023-11-14 22:20+00:00"
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            cmd_show(args)
+        check(fmt(1700000000000) in output.getvalue()
+              and fmt(1700001500000) not in output.getvalue(),
+              "until filter keeps earlier records only")
+        args.until = None
 
         # No-match exits non-zero for both show and summary.
         args.pattern = "does-not-exist"
@@ -1637,16 +2126,42 @@ def self_test():
     return 0
 
 
+COMMANDS = ("current", "list", "show", "summary")
+
+USAGE = """%(prog)s [current] [PATTERN] [--plain] [--no-names] [--dir DIR] [--appdir DIR] [--profile NAME]
+       %(prog)s list [PATTERN] [--since WHEN] [--until WHEN] [--dir DIR] [--profile NAME]
+       %(prog)s show PATTERN [-n N | --all] [--no-heartbeats] [--online-only] [--since WHEN] [--until WHEN]
+       %(prog)s summary [PATTERN] [--since WHEN] [--until WHEN] [--dir DIR] [--profile NAME]"""
+
+EPILOG = """status screen keys:
+  arrows or j/k move · PgUp/PgDn page · g/G first/last · / or Ctrl+F find
+  Tab service filter (All, Telegram, WhatsApp) · Esc clear search
+  Enter history · m link a person across services · u unlink · r refresh
+  F1 or ? help (explains every status label) · q quit (Back in history)
+
+statuses are the latest reports nchat recorded, not live presence; a report
+is fresh for 5 minutes.
+
+examples:
+  nchat-presence                        open the status screen
+  nchat-presence current <name>         open it filtered to a name or number
+  nchat-presence <name> --plain         print the filtered table instead
+  nchat-presence show '<name>' --since 'YYYY-MM-DD HH:MM' --no-heartbeats -n 30"""
+
+
 def main():
     parser = argparse.ArgumentParser(
-        prog=PROGRAM,
+        prog=PROGRAM, usage=USAGE, epilog=EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
         description="Browse one row per person with Telegram and WhatsApp columns. "
-                    "Status and history update automatically. Use arrows, Tab, / search, r refresh and q quit. "
+                    "Status and history update automatically. "
                     "Read the local nchat presence history under "
                     "~/.config/nchat/presence/. Patterns match user ids/numbers "
-                    "and, when the local cache is readable, display names.")
-    parser.add_argument("command", nargs="?", choices=["current", "list", "show", "summary"],
-                        help="current status screen (default) / legacy list / history / summary")
+                    "and, when the local cache is readable, display names. "
+                    "A bare PATTERN means current PATTERN.")
+    parser.add_argument("command", nargs="?", metavar="COMMAND",
+                        help="current status screen (default) / legacy list / history / summary; "
+                             "anything else is a current PATTERN")
     parser.add_argument("pattern", nargs="?", default="",
                         help="user id, number or display name to filter; required for show")
     parser.add_argument("--dir", default=default_dir(), help="presence directory (default %(default)s)")
@@ -1670,6 +2185,11 @@ def main():
     parser.add_argument("--self-test", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
 
+    if args.command is not None and args.command not in COMMANDS:
+        if args.pattern:
+            parser.error("unknown command %r. To find a person, quote the whole name: "
+                         "%s current '%s %s'" % (args.command, PROGRAM, args.command, args.pattern))
+        args.command, args.pattern = "current", args.command
     if args.n <= 0:
         parser.error("-n must be a positive number of records")
     if args.all:

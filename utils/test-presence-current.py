@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import pty
+import re
 import select
 import signal
 import sqlite3
@@ -35,6 +36,71 @@ def check(condition, message):
         raise AssertionError(message)
 
 
+def teardown_check():
+    """A failed terminal restoration step must not mask the viewer error."""
+    error = ValueError('synthetic viewer failure')
+    window = Window([], 80)
+    for failed in ('keypad', 'echo', 'nocbreak', 'endwin'):
+        calls = []
+
+        def record(name):
+            calls.append(name)
+            if name == failed:
+                raise curses.error('synthetic restoration failure')
+
+        def fail(_):
+            raise error
+
+        with patch.object(window, 'keypad', side_effect=lambda enabled: None if enabled else record('keypad')), \
+             patch.object(curses, 'initscr', return_value=window), patch.object(curses, 'noecho'), \
+             patch.object(curses, 'cbreak'), patch.object(curses, 'echo', side_effect=lambda: record('echo')), \
+             patch.object(curses, 'nocbreak', side_effect=lambda: record('nocbreak')), \
+             patch.object(curses, 'endwin', side_effect=lambda: record('endwin')):
+            try:
+                app.run_screen(fail)
+            except ValueError as original:
+                check(original is error, 'Restoration replaced the viewer exception')
+            else:
+                check(False, 'Restoration swallowed the viewer exception')
+        check(calls == ['keypad', 'echo', 'nocbreak', 'endwin'], 'Restoration skipped a step: %r' % calls)
+
+
+class Clock:
+    """A monotonic clock the key script can move forward."""
+    def __init__(self): self.value = 1000.0
+    def __call__(self): return self.value
+    def after(self, seconds, key):
+        def step():
+            self.value += seconds
+            return key
+        return step
+
+
+def frame_text(frame):
+    return '\n'.join(value[0] for _, value in sorted(frame.items()))
+
+
+MATCH_LABELS = (' · Phone/account match', ' · Single service', ' · Linked by you')
+
+
+def panel_row(frame):
+    """Row of the selected person's details heading (bold, after the list)."""
+    return next((y for y, (text, attribute) in sorted(frame.items())
+                 if y >= 4 and attribute & curses.A_BOLD and (
+                     any(label in text for label in MATCH_LABELS)
+                     or any(label.strip(' ·') in frame.get(y + 1, ('', 0))[0] for label in MATCH_LABELS))), None)
+
+
+def panel_title(frame):
+    row = panel_row(frame)
+    return '' if row is None else frame[row][0]
+
+
+def note_line(frame):
+    """The dimmed note line of the list screen."""
+    return next((text for _, (text, attribute) in sorted(frame.items()) if attribute & curses.A_DIM), '')
+
+
 class Window:
     def __init__(self, keys, width, height=24):
         self.keys = iter(keys)
@@ -42,14 +108,310 @@ class Window:
         self.height = height
         self.frames = []
         self.lines = {}
+        self.parts = {}
+        self.part_frames = []
 
     def keypad(self, _): pass
     def timeout(self, _): pass
     def getmaxyx(self): return self.height, self.width
-    def erase(self): self.lines = {}
-    def addstr(self, y, x, text, attribute): self.lines[y] = (text, attribute)
-    def refresh(self): self.frames.append(dict(self.lines))
-    def get_wch(self): return next(self.keys)
+    def erase(self): self.lines, self.parts = {}, {}
+    def addstr(self, y, x, text, attribute):
+        # Segments drawn further along a row extend its text; parts keeps each one.
+        if x and y in self.lines:
+            self.lines[y] = (self.lines[y][0] + text, self.lines[y][1])
+        else:
+            self.lines[y] = (text, attribute)
+        self.parts.setdefault(y, []).append((text, attribute))
+    def refresh(self):
+        self.frames.append(dict(self.lines))
+        self.part_frames.append({y: list(parts) for y, parts in self.parts.items()})
+    def get_wch(self):
+        key = next(self.keys)
+        if callable(key):
+            key = key()
+        if isinstance(key, Exception):
+            raise key
+        return key
+
+
+COLOUR_PARAMETERS = set(range(30, 39)) | set(range(40, 49)) | set(range(90, 98)) | set(range(100, 108))
+
+
+def check_no_colour(output):
+    """Only bold, dim and reverse: no SGR sets a colour (39/49 reset to the
+    terminal's own defaults and are allowed)."""
+    for match in re.finditer(rb'\x1b\[([0-9;]*)m', bytes(output)):
+        parameters = {int(value) for value in match.group(1).split(b';') if value}
+        check(not parameters & COLOUR_PARAMETERS,
+              'Terminal output sets a colour: %r' % match.group(0))
+
+
+def vocabulary_checks():
+    """Every status value of the approved table, at a fixed local noon so
+    today/yesterday/year logic is independent of when and where tests run."""
+    noon = app.datetime.datetime(2026, 12, 27, 12, 0)
+    now = int(noon.timestamp() * 1000)
+    local = lambda *parts: int(app.datetime.datetime(*parts).timestamp() * 1000)
+    minute = 60_000
+
+    def item(ts=None, hidden=False, **record):
+        value = None if ts is None else dict(dict(ts=ts, u='x', on=0, seen=-1, recent=0), **record)
+        return dict(record=value, hidden=hidden, identifier='1001', checked_ts=ts or 0)
+
+    fresh, stale = now - 2 * minute, now - 18 * minute
+    table = [
+        (item(fresh, on=1), 'Reported online · 2m ago'),
+        (item(now - 30_000, on=1), 'Reported online · just now'),
+        (item(now + 30_000, on=1), 'Reported online · just now'),   # within the 60 s tolerance
+        (item(stale, on=1), 'Was online · 18m ago'),
+        (item(now - 3 * 3600_000, on=1), 'Was online · 3h ago'),
+        (item(now + 120_000, on=1), 'Clock mismatch'),
+        (item(now + 120_000, seen=local(2026, 12, 27, 0, 51)), 'Clock mismatch'),
+        (item(fresh, seen=local(2026, 12, 27, 0, 51)), 'Last seen today 00:51'),
+        (item(fresh, seen=local(2026, 12, 25, 23, 35)), 'Last seen 25 Dec 23:35'),
+        (item(stale, seen=local(2026, 12, 25, 23, 35)), 'Last seen 25 Dec 23:35 · stale'),
+        (item(fresh, seen=local(2026, 12, 26, 23, 35)), 'Last seen yesterday 23:35'),
+        (item(stale, seen=local(2026, 12, 26, 23, 35)), 'Last seen yesterday · stale'),
+        (item(fresh, seen=local(2025, 11, 22, 2, 13)), 'Last seen 22 Nov 2025 02:13'),
+        (item(stale, seen=local(2025, 11, 22, 2, 13)), 'Last seen 22 Nov 2025 · stale'),
+        (item(fresh, recent=1), 'Seen recently'),
+        (item(stale, recent=1), 'Seen recently · stale'),
+        (item(fresh, seen=2), 'Within a week'),
+        (item(stale, seen=1), 'Within a month · stale'),
+        (item(fresh, seen=-1), 'Unavailable'),
+        (item(stale, seen=0), 'Unavailable'),
+        (item(fresh, hidden=True, on=1), 'Unavailable'),
+        (item(), 'No report'),
+        (None, '—'),
+    ]
+    for value, expected in table:
+        label = app.status_label(value, now)
+        check(label == expected, 'Status label %r, expected %r' % (label, expected))
+        check(app.text_cells(label) <= 30, 'Status label exceeds 30 cells: %r' % label)
+        detail = app.status_detail('Telegram', value, now, 100)
+        check('seen Seen' not in detail and 'seen —' not in detail and not re.search('· report (just|[0-9])', detail),
+              'Details panel mixes poll and platform times: %r' % detail)
+    # Narrow cells drop the time before "stale", and "stale" before clipping.
+    old = item(stale, seen=local(2026, 12, 25, 23, 35))
+    check(app.status_label(old, now, 24) == 'Last seen 25 Dec · stale', 'Time was not dropped before stale')
+    check(app.status_label(old, now, 20) == 'Last seen 25 Dec', 'Stale was not dropped last')
+    check(app.status_label(old, now, 10).endswith('…'), 'A too-narrow cell is not clipped visibly')
+    yesterday = dict(item(stale, seen=local(2026, 12, 26, 23, 35)), service='Telegram')
+    person = dict(name='Synthetic contact', manual=False, members=[yesterday])
+    panel = app.panel_lines(person, now, 215)
+    check(any('Last seen yesterday 23:35 · stale · Checked 18m ago' in text for text, _ in panel),
+          'The wide panel dropped the platform time: %r' % panel)
+    check(app.service_summary(person, 'Telegram', now, 70) == 'Last seen yesterday · stale',
+          'The list cell did not keep its 30-cell limit')
+    detail = app.status_detail('WhatsApp', item(now - 4 * minute, seen=local(2026, 12, 27, 0, 51)), now, 100)
+    check(detail == 'WhatsApp 1001 · Last seen today 00:51 · Checked 4m ago', 'Panel wording: %r' % detail)
+    detail = app.status_detail('Telegram', item(fresh, on=1), now, 100)
+    check(detail == 'Telegram 1001 · Reported online · Checked 2m ago', 'Panel wording: %r' % detail)
+    detail = app.status_detail('Telegram', dict(item(stale, seen=-1), hidden=True, checked_ts=fresh), now, 100)
+    check(detail.endswith('Unavailable · Checked 2m ago'), 'Hidden panel ignores the marker time: %r' % detail)
+    check('Checked' not in app.status_detail('Telegram', item(), now, 100), 'No report claims a check')
+    check('(' in app.status_detail('Telegram', item(fresh, on=1), now, 120), 'Wide panel lacks the report time')
+    check(app.people_count(1) == '1 person' and app.people_count(2) == '2 people', 'People count grammar')
+
+
+def help_checks(args, people, person):
+    """F1 and ? open help from every screen; ? and q type while searching."""
+    help_text = '\n'.join(text for text, _ in app.help_lines(99))
+    for needed in ('Reported online', 'Was online', 'Last seen', 'Seen recently', 'Within a week',
+                   'Within a month', 'stale', 'Clock mismatch', 'Unavailable', 'No report', '—',
+                   '5 minutes', 'No end observed', 'End unknown', '*', '~', 'Checked',
+                   'm · u', 'Link to the same person', 'unlink', 'All → Telegram → WhatsApp'):
+        check(needed in help_text, 'Help does not explain %r' % needed)
+    check(len(app.help_lines(99)) + 1 <= 30, 'Help does not fit one 100x30 screen')
+    for width in (26, 40, 60, 100, 216):
+        check(all(app.text_cells(text) <= width - 1 for text, _ in app.help_lines(width - 1)),
+              'Help crosses the edge at %d columns' % width)
+    for opener in (curses.KEY_F1, '?'):
+        for closer in ('\x1b', 'q', curses.KEY_F1, '?'):
+            window = Window([opener, closer, 'q'], 100, 30)
+            with patch.object(curses, 'curs_set'):
+                app.browse_current(window, args)
+            texts = [frame_text(frame) for frame in window.frames]
+            check('HELP · nchat-presence' in texts[1] and 'Latest reported status' in texts[2],
+                  'Help did not open with %r or close with %r' % (opener, closer))
+            check('Esc Close' in texts[1] and not any('↑↓ Scroll' in text for text in texts[1:2]),
+                  'Help at 100x30 is not one screen')
+    # While typing, ? and q are text, and F1 still opens help.
+    window = Window(['/', '?', 'q', curses.KEY_F1, '\x1b', '\n', 'q'], 80)
+    with patch.object(curses, 'curs_set'), patch.object(app, 'browse_person'):
+        app.browse_current(window, args)
+    texts = [frame_text(frame) for frame in window.frames]
+    check('?q_' in texts[3] and 'HELP' in texts[4] and '?q_' in texts[5],
+          'Search does not type ? and q, or F1 loses the query')
+    for opener in (curses.KEY_F1, '?'):
+        window = Window([opener, 'q', 'q'], 80, 24)
+        with patch.object(app, 'person_intervals', return_value=[]):
+            app.browse_person(window, args, person)
+        check('HELP' in frame_text(window.frames[1]) and 'Online activity' in frame_text(window.frames[2]),
+              'Help does not open from history with %r' % opener)
+    window = Window(['?', curses.KEY_F1, '\x1b', '\x1b'], 80, 24)
+    check(app.pick_person_link(window, person, people) is None, 'Picker help broke cancelling')
+    texts = [frame_text(frame) for frame in window.frames]
+    check('?_' in texts[1] and 'HELP' in texts[2] and '?_' in texts[3], 'Picker ? is not text or F1 lacks help')
+    show = Window(['j', 'G', 'q'], 40, 12)
+    app.show_help(show)
+    check('↑↓ Scroll' in frame_text(show.frames[0]) and show.frames[0] != show.frames[1],
+          'Help does not scroll on a small screen')
+    # Footers adapt but always keep Help and Quit/Back.
+    for width in (26, 30, 40, 60, 80, 100, 140, 216):
+        lines = app.footer_lines([('Enter History', 1), ('/ Find', 1), ('Tab Service', 3), ('m Link', 2),
+                                  ('u Unlink', 2), ('r Refresh', 5), ('PgUp/PgDn Page', 6), ('g/G Ends', 7),
+                                  ('F1 Help', 0), ('q Quit', 0)], width - 1)
+        check(len(lines) <= 2 and all(app.text_cells(line) <= width - 1 for line in lines)
+              and 'F1 Help' in ' '.join(lines) and 'q Quit' in ' '.join(lines), 'Footer at %d: %r' % (width, lines))
+        for height in (12, 24):
+            window = Window(['q'], width, height)
+            with patch.object(app, 'person_intervals', return_value=[]):
+                app.browse_person(window, args, person)
+            text = frame_text(window.frames[0])
+            check(width < 26 or height < 12 or ('F1 Help' in text and 'q/Esc Back' in text), 'History footer at %d' % width)
+            window = Window(['\x1b'], width, height)
+            app.pick_person_link(window, person, people)
+            text = frame_text(window.frames[0])
+            check('F1 Help' in text and 'Esc Back' in text, 'Picker footer at %d: %r' % (width, text))
+    # Tab cycles All → Telegram → WhatsApp → All.
+    window = Window(['\t', '\t', '\t', 'q'], 100)
+    with patch.object(curses, 'curs_set'):
+        app.browse_current(window, args)
+    labels = [frame[2][0].split(' · ')[0].strip() for frame in window.frames]
+    check(labels == ['ALL PEOPLE', 'WITH TELEGRAM', 'WITH WHATSAPP', 'ALL PEOPLE'], 'Tab order: %r' % labels)
+
+
+def cli_checks(args):
+    """CLI help, the bare-pattern shortcut and the legacy commands' format."""
+    def run(*argv):
+        return subprocess.run([sys.executable, str(SCRIPT), *argv, '--dir', args.dir, '--appdir', args.appdir],
+                              capture_output=True, text=True, timeout=10)
+    help_text = run('--help').stdout
+    check(help_text.startswith('usage: nchat-presence [current] [PATTERN]'), 'Usage line is wrong')
+    for needed in ('Enter history', 'm link', 'u unlink', 'F1 or ? help', 'nchat-presence current <name>',
+                   "show '<name>' --since 'YYYY-MM-DD HH:MM' --no-heartbeats -n 30"):
+        check(needed in help_text, '--help does not mention %r' % needed)
+    bare, explicit = run('alex'), run('current', 'alex')
+    check(bare.returncode == 0 and bare.stdout == explicit.stdout and 'Alex' in bare.stdout,
+          'A bare pattern does not behave like current PATTERN')
+    two = run('alex', 'smith')
+    check(two.returncode == 2 and "current 'alex smith'" in two.stderr, 'Two bare words lack a helpful error')
+    # The assistant skill parses these; their format must not change.
+    shown = run('show', 'jamie', '--since', '2000-01-01 00:00', '--no-heartbeats', '-n', '30')
+    check(shown.returncode == 0 and shown.stdout and all(
+        re.match(r'^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d [+-]\d{4}  (hb |   ) Jamie <100> (online|offline|seen)', line)
+        for line in shown.stdout.splitlines()), 'Legacy show output changed: %r' % shown.stdout)
+    listed = run('list')
+    check(listed.returncode == 0 and re.search(r'Telegram_fixture +Jamie <100> +\d{4}-.*samples, \d+ online, \d+ heartbeats\)',
+                                               listed.stdout), 'Legacy list output changed')
+    summary = run('summary', 'jamie')
+    check(summary.returncode == 0 and 'Telegram_fixture / Jamie <100>' in summary.stdout
+          and '  last state   : ' in summary.stdout, 'Legacy summary output changed')
+    check(run('show').returncode == 1, 'show without a pattern no longer fails')
+
+
+def layout_checks(args):
+    """Panel under the list, proportional columns, cards before cut values."""
+    now = int(app.datetime.datetime(2026, 12, 27, 12, 0).timestamp() * 1000)
+    minute = 60_000
+
+    def member(service, uid, ts, **record):
+        value = dict(dict(ts=ts, u=uid, on=0, seen=-1, recent=0), **record)
+        return dict(key=(service + '_layout', uid), record=value, hidden=False, identifier=uid,
+                    service=service, name=uid, phone='', named=True, checked_ts=ts)
+
+    longest = int(app.datetime.datetime(2026, 12, 25, 23, 35).timestamp() * 1000)
+    people_long = [
+        dict(name='Person %d with a rather long synthetic name' % index, manual=False,
+             members=[member('Telegram', '10%d' % index, now - 18 * minute, seen=longest),
+                      member('WhatsApp', '9000000000%d@lid' % index, now - 2 * minute, on=1)])
+        for index in range(3)]
+    for person in people_long:
+        person['key'] = tuple(item['key'] for item in person['members'])
+    check(app.status_label(people_long[0]['members'][0], now) == 'Last seen 25 Dec 23:35 · stale',
+          'Layout fixture lost its 30-cell value')
+    kind, sizes = app.list_layout(people_long, 215, now)
+    check(kind == 'table' and sizes[0] == 60 and abs(sizes[1] - sizes[2]) <= 1
+          and sum(sizes) + 8 == 215, 'Wide columns are not 60 cells of name and an equal split: %r' % (sizes,))
+    kind, sizes = app.list_layout(people_long, 99, now)
+    check(kind == 'table' and sizes[0] == 29 and min(sizes[1:]) >= 30, 'Columns at 100: %r' % (sizes,))
+    check(app.list_layout(people_long, 79, now)[0] == 'cards', 'An 80-column table would cut 30-cell values')
+    for width in range(40, 217):
+        lines = app.current_lines(people_long, width - 1, now)
+        for text, _, _ in lines:
+            values = text.split('│')[1:] if '│' in text else ([text] if text.startswith('    ') else [])
+            check(all('…' not in value for value in values), 'A status value is cut at %d: %r' % (width, text))
+            check(app.text_cells(text) <= width - 1, 'A row crosses the edge at %d' % width)
+        for index, (text, _) in enumerate(app.panel_lines(people_long[0], now, width - 1)):
+            check(app.text_cells(text) <= width - 1 and (index == 0 or '…' not in text),
+                  'Panel cut at %d: %r' % (width, text))
+    # A short list keeps the panel right under it and the footer at the bottom.
+    with patch.object(app, 'current_people', return_value=people_long), \
+         patch.object(app.time, 'time', return_value=now / 1000):
+        for width, height in ((216, 64), (100, 30), (60, 20), (40, 20)):
+            window = Window(['q'], width, height)
+            app.browse_current(window, args)
+            frame = window.frames[0]
+            rows = [y for y in frame if 4 <= y < panel_row(frame)]
+            check(panel_row(frame) == max(rows) + 2, 'The panel is not directly under the list at %dx%d' % (width, height))
+            check('q Quit' in frame[height - 1][0], 'The footer is not anchored at the bottom at %dx%d' % (width, height))
+            check(all('…' not in frame.get(y, ('', 0))[0] for y in (0, 1, 2, height - 1, height - 2, height - 3)),
+                  'List header, note or footer is clipped at %dx%d' % (width, height))
+    for width in (40, 60, 100):
+        for skipped in (False, True):
+            def intervals(*_):
+                if skipped:
+                    app.warn('synthetic malformed line', 'skipped')
+                return []
+            window = Window(['q'], width, 20)
+            with patch.object(app, 'person_intervals', side_effect=intervals):
+                app.browse_person(window, args, people_long[0])
+            header = [window.frames[0][y][0] for y in (0, 1, 2)]
+            check(all('…' not in text for text in header[1:]) and (not skipped or 'skipped' in header[2]),
+                  'History header is clipped at %d: %r' % (width, header))
+
+
+def picker_checks():
+    """Readable candidates with their service, likely names first, IDs only to disambiguate."""
+    def person(name, uid, service='WhatsApp', named=True):
+        item = dict(key=(service + 'Md_pick', uid), service=service, name=name, identifier=uid,
+                    phone='', named=named, record=None, hidden=False)
+        return dict(name=name, key=(item['key'],), members=[item], manual=False)
+    source = person('Alex Example', '1001', 'Telegram')
+    people = [person(*values) for values in (
+        ('Bob Other', '900000000001@lid'), ('Harper F.', '900000000002@lid'), ('Harper F.', '900000000003@lid'),
+        ('Zed Alex Example Jr', '900000000004@lid'), ('Alex E.', '900000000005@lid'),
+        ('Alex Example', '900000000006@lid'), ('Al', '900000000007@lid'), ('+15550100077', '15550100077', 'WhatsApp', False))]
+    window = Window(['\x1b'], 100, 30)
+    app.pick_person_link(window, source, people)
+    frame, parts = window.frames[0], window.part_frames[0]
+    rows = [frame[y][0] for y in range(4, 4 + len(people))]
+    check([row.split(' · ', 1)[1].split('  ')[0] for row in rows] ==
+          ['Alex Example', 'Alex E.', 'Zed Alex Example Jr', '+15550100077', 'Al', 'Bob Other', 'Harper F.', 'Harper F.'],
+          'Picker does not rank exact, prefix and substring name matches first: %r' % rows)
+    check(all(row[2:].startswith('WhatsApp · ') for row in rows), 'Picker rows lack the service')
+    check(rows[0].startswith('› '), 'Picker selection is not marked')
+    check('Link Alex Example (Telegram)' in frame[0][0] and 'on WhatsApp' in frame[1][0], 'Picker heading is vague')
+    for y in range(4, 4 + len(people)):
+        segments = parts[y]
+        harper = 'Harper F.' in segments[0][0]
+        check(('@lid' in ''.join(text for text, _ in segments)) == harper,
+              'Raw IDs are shown when not needed, or hidden when names collide: %r' % segments)
+        if harper:
+            check(segments[-1][1] & curses.A_DIM and '@lid' in segments[-1][0], 'Disambiguating ID is not dimmed')
+    # Typed text ranks names starting with it first, and IDs still match.
+    window = Window(list('har') + ['\x1b'], 100, 30)
+    app.pick_person_link(window, source, people)
+    check('Harper F.' in window.frames[3][4][0] and 'Harper F.' in window.frames[3][5][0], 'Typed prefix is not ranked first')
+    window = Window(list('900000000005') + ['\n'], 100, 30)
+    check(app.pick_person_link(window, source, people)['name'] == 'Alex E.', 'Picker cannot find a candidate by ID')
+    check(app.name_rank(['Dana P.'], ['Dana Placeholder']) == 1 and app.name_rank(['Al'], ['Alex']) == 3,
+          'Name ranking treats punctuation or very short names wrongly')
+    for width in (26, 40, 60):
+        window = Window(['\x1b'], width, 20)
+        app.pick_person_link(window, source, people)
+        check(all(app.text_cells(text) <= width - 1 for text, _ in window.frames[0].values()), 'Picker overflows at %d' % width)
 
 
 def terminal_check(args, width, interrupt=False, linking=False, history_query='jamie'):
@@ -73,9 +435,17 @@ def terminal_check(args, width, interrupt=False, linking=False, history_query='j
                     except OSError:
                         break
         deadline = time.monotonic() + 2
-        while b'Latest status' not in output and time.monotonic() < deadline:
+        while b'Latest reported status' not in output and time.monotonic() < deadline:
             read_for(.05)
-        check(b'Latest status' in output, 'Normal CLI did not open the status screen')
+        check(b'Latest reported status' in output, 'Normal CLI did not open the status screen')
+        help_start = len(output)
+        os.write(master, b'\x1bOP')  # F1 as the terminal sends it
+        deadline = time.monotonic() + 2
+        while b'HELP' not in output[help_start:] and time.monotonic() < deadline:
+            read_for(.03)
+        check(b'HELP' in output[help_start:], 'F1 from a real terminal does not open help')
+        os.write(master, b'\x1b')
+        read_for(.15)
         if linking:
             preference = Path(args.appdir) / 'presence-contact-links.json'
             os.write(master, b'm')
@@ -102,7 +472,7 @@ def terminal_check(args, width, interrupt=False, linking=False, history_query='j
         history = output[history_start:]
         check(b'Online activity' in history and b'DURATION' in history and b'SERVICE' in history,
               'Native history view misses the contact, date table or service heading')
-        check((b'Unknown' if history_query == 'alex' else b'Not recorded') in history
+        check((b'Unknown' if history_query == 'alex' else b'No end observed') in history
               and b'Telegram' in history, 'Native history view hides missing starts/ends or full service names')
         fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack('HHHH', 24, 40, 0, 0))
         os.kill(child, signal.SIGWINCH)
@@ -125,6 +495,7 @@ def terminal_check(args, width, interrupt=False, linking=False, history_query='j
                 break
         check(finished, 'Native terminal UI did not respond to q')
         check(b'Traceback' not in output, 'Native terminal UI raised an exception')
+        check_no_colour(output)
     finally:
         if not finished:
             os.kill(child, signal.SIGKILL)
@@ -155,11 +526,11 @@ def terminal_live_check():
                         output.extend(os.read(master, 65536))
                 check(False, 'Live terminal did not display ' + repr(text))
 
-            wait_for(b'Latest status')
+            wait_for(b'Latest reported status')
             checkpoint = len(output)
             with path.open('a') as stream:
                 stream.write(json.dumps(dict(ts=base + 60_000, u='100', on=1, seen=-1)) + '\n')
-            wait_for(b'Online', checkpoint)  # No key press or refresh command.
+            wait_for(b'Reported online', checkpoint)  # No key press or refresh command.
             os.write(master, b'\n')
             wait_for(b'Online activity')
             checkpoint = len(output)
@@ -181,6 +552,7 @@ def terminal_live_check():
                     check(os.waitstatus_to_exitcode(status) == 0, 'Live terminal failed to exit')
                     break
             check(finished and b'Traceback' not in output, 'Live terminal failed')
+            check_no_colour(output)
         finally:
             if not finished:
                 os.kill(child, signal.SIGKILL)
@@ -188,6 +560,7 @@ def terminal_live_check():
             os.close(master)
 
 
+teardown_check()
 with tempfile.TemporaryDirectory(prefix='nchat-current-ui-') as temporary:
     root = Path(temporary)
     directory = root / 'presence'
@@ -220,22 +593,20 @@ with tempfile.TemporaryDirectory(prefix='nchat-current-ui-') as temporary:
     people = app.current_people(args)
     by_name = {item['name']: item for item in contacts}
     check(len(contacts) == 7, 'Accounts or duplicate names were merged')
-    check(app.current_fields(by_name['Jamie'], now)[0] == 'Unconfirmed', 'Heartbeat renewed stale online status')
+    check(app.status_label(by_name['Jamie'], now) == 'Was online · 15m ago', 'Heartbeat renewed stale online status')
     check(by_name['Jamie']['record']['ts'] == now - 900_000, 'Report age uses a heartbeat timestamp')
-    check(app.current_fields(by_name['Fresh'], now)[0] == 'Online', 'Fresh online report missing')
+    check(app.status_label(by_name['Fresh'], now) == 'Reported online · just now', 'Fresh online report missing')
     boundary = dict(by_name['Fresh'], record=dict(by_name['Fresh']['record'], ts=now - 300_000))
-    check(app.current_fields(boundary, now)[0] == 'Online', 'Five-minute boundary changed')
+    check(app.status_label(boundary, now).startswith('Reported online'), 'Five-minute boundary changed')
     boundary['record']['ts'] -= 1
-    check(app.current_fields(boundary, now)[0] == 'Unconfirmed', 'Expired online report remains fresh')
-    check(app.current_fields(by_name['Hidden'], now)[:2] == ('Unavailable', 'Unavailable'), 'Hidden record exposed old state')
-    check(app.current_fields(by_name['Recent'], now)[0] == 'Seen recently', 'Coarse status became offline')
+    check(app.status_label(boundary, now).startswith('Was online'), 'Expired online report remains fresh')
+    check(app.status_label(by_name['Hidden'], now) == 'Unavailable', 'Hidden record exposed old state')
+    check(app.status_label(by_name['Recent'], now) == 'Seen recently', 'Coarse status became offline')
     check(app.report_age(now + 120_000, now) == 'Clock mismatch', 'Future timestamps treated as fresh')
     future = dict(by_name['Jamie'], record=dict(by_name['Jamie']['record'], ts=now + 120_000, on=0))
-    check(app.current_fields(future, now)[0] == 'Unconfirmed', 'Future offline sample claims a current state')
+    check(app.status_label(future, now) == 'Clock mismatch', 'Future offline sample claims a current state')
     check(app.report_age(now - 90_000, now) == '1m ago', 'Report age is unreadable')
-    check(app.readable_seen(2, now) == 'Within last week', 'Coarse last-seen timestamp corrupted')
-    check(app.readable_seen(1, now) == 'Within last month', 'Monthly last-seen sentinel corrupted')
-    check('Yesterday' in app.readable_seen(now - 86_400_000, now), 'Yesterday formatting missing')
+    vocabulary_checks()
     check(len(app.current_rows(people, 'alex', 'All')) == 2, 'Same-name people were silently joined')
     check(len(app.current_rows(people, 'alex', 'Telegram')) == 1, 'Service filter leaks rows')
     for width in (1, 12, 26, 40, 80, 120):
@@ -251,18 +622,27 @@ with tempfile.TemporaryDirectory(prefix='nchat-current-ui-') as temporary:
     text = output.getvalue()
     check('WHATSAPP' in text and 'TELEGRAM' in text and 'Jamie' in text, 'Grouped plain view missing names')
     check('samples' not in text and 'heartbeats' not in text and '@s.whatsapp.net' not in text, 'Current rows contain historical clutter')
+    check('Latest reported status' in text and 'Was online' in text and 'Reported online' in text
+          and 'Unconfirmed' not in text and 'Old ·' not in text, 'Plain output keeps the old vocabulary')
     for width in (40, 80, 120):
         keys = ['j', '\t', '/', 'j', 'a', 'm', 'i', 'e', '\n', '\x1b', 'G', 'g', 'r', curses.KEY_NPAGE, 'q']
         window = Window(keys, width)
         with patch.object(curses, 'curs_set'), patch.object(curses, 'has_colors', return_value=False):
             app.browse_current(window, args)
         frames = ['\n'.join(value[0] for _, value in sorted(frame.items())) for frame in window.frames]
-        check('WHATSAPP' in frames[2] and 'Jamie' not in frames[2], 'Tab does not filter the service')
+        check('WITH TELEGRAM' in frames[2] and 'Jamie' in frames[2] and 'Fresh' not in frames[2],
+              'Tab does not move to the first service column (Telegram)')
         check(any('jamie_' in frame for frame in frames), 'Search does not update as typed')
-        check(any('Live' in frame and 'updated' in frame for frame in frames), 'Live refresh indicator missing')
+        check(any('Auto-refresh · ' in frame for frame in frames), 'Auto-refresh indicator missing')
+        check(not any('Live' in frame for frame in frames), 'The list still claims to be live')
         check(any('Alex' in frame and '123' in frame for frame in frames), 'Selected identity detail missing')
         for frame in window.frames:
-            check('q Quit' in frame[23][0], 'Quit help is clipped or absent')
+            footer = frame.get(22, ('', 0))[0] + '\n' + frame[23][0]
+            if 'SEARCH name/number' in frame[2][0]:
+                check('Enter Apply · Esc Cancel' in footer and 'q Quit' not in footer and 'F1 Help' in footer,
+                      'Typing a search still advertises q Quit: %r' % footer)
+            else:
+                check('q Quit' in footer and 'F1 Help' in footer, 'Quit or Help is clipped or absent: %r' % footer)
             for text, _ in frame.values():
                 check(sum(max(0, app._libc.wcwidth(char)) for char in text) < width,
                       'Rendered frame crosses the terminal edge')
@@ -274,18 +654,26 @@ with tempfile.TemporaryDirectory(prefix='nchat-current-ui-') as temporary:
             app.browse_current(window, args)
         check(any('q Quit' in value[0] for value in window.frames[-1].values()),
               'Small terminal cannot discover exit')
-        if height >= (13 if width < 45 else 12):
-            check(people[-1]['name'].split()[0] in window.frames[1][height - 6][0], 'Last-contact navigation lost selection')
-    for width in (26, 40, 63, 64, 71, 72, 93, 94, 95, 120):
+        if len(window.frames[1]) > 1:   # not the one-line small-screen message
+            check(people[-1]['name'].split()[0] in panel_title(window.frames[1]), 'Last-contact navigation lost selection at %dx%d: %s' % (width, height, frame_text(window.frames[1])))
+    for width in range(26, 130, 3):
         window = Window(['q'], width)
         with patch.object(curses, 'curs_set'), patch.object(curses, 'has_colors', return_value=False):
             app.browse_current(window, args)
-        heading = window.frames[0][3][0]
-        check(('WHATSAPP' in heading) == (width >= 45), 'Column heading and row layout disagree at a width boundary')
+        heading, first_row = window.frames[0][3][0], window.frames[0][4][0]
+        check(('│' in heading) == ('│' in first_row), 'Column heading and row layout disagree at %d columns' % width)
     window = Window(['/', 'q', 'q', '\n', '\x1b', 'q'], 80)
     with patch.object(curses, 'curs_set'), patch.object(curses, 'has_colors', return_value=False):
         app.browse_current(window, args)
     check(any('qq_' in frame[2][0] for frame in window.frames), 'Typing q in search exits the browser')
+    window = Window(['\t', '/', 'x', '\x1b', '\x1b', 'q'], 80)
+    with patch.object(curses, 'curs_set'):
+        app.browse_current(window, argparse.Namespace(**dict(vars(args), pattern='Alex')))
+    check('Alexx_' in window.frames[3][2][0], 'Search did not preview the edited query')
+    check('WITH TELEGRAM · Find Alex' in window.frames[4][2][0]
+          and 'Alex' in panel_title(window.frames[4]), 'Esc did not restore the applied search')
+    check('ALL PEOPLE' in window.frames[5][2][0] and 'Find Alex' not in window.frames[5][2][0],
+          'A second Esc did not clear the search and service filters')
     alex_tg = next(item for item in contacts if item['key'] == ('Telegram_fixture', '101'))
     alex_wa = next(item for item in contacts if item['key'] == ('WhatsAppMd_fixture', '123@s.whatsapp.net'))
     alex_person = {'name': 'Alex',
@@ -384,8 +772,13 @@ with tempfile.TemporaryDirectory(prefix='nchat-current-ui-') as temporary:
     narrow = app.interval_lines(crossing, 25, midnight)
     check('00:00:06' in narrow[1] and 'ends 10 Nov' in narrow[2], 'Narrow midnight crossing loses the end date')
     missing = app.interval_lines(dict(crossing, end_ts=None, end_kind='open'), 79, midnight)
-    check('Not recorded' in missing[0] and 'Unknown' in missing[0] and 'open?' not in missing[0],
-          'Missing end implies a live online claim or an estimated duration')
+    check('No end observed' in missing[0] and 'Unknown' in missing[0] and 'open?' not in missing[0],
+          'Open interval implies a live online claim or an estimated duration')
+    for kind in ('unknown', 'hidden'):
+        lost = app.interval_lines(dict(crossing, end_ts=None, end_kind=kind), 79, midnight)
+        check('End unknown' in lost[0] and 'No end observed' not in lost[0], 'A lost interval end looks open')
+        lost = app.interval_lines(dict(crossing, end_ts=None, end_kind=kind), 30, midnight)
+        check('→ End unknown' in lost[1], 'Narrow history hides a lost interval end')
     point_person = dict(alex_person, name='Last-seen fixture')
     window = Window(['q'], 80, 24)
     with patch.object(app, 'person_intervals', return_value=[dict(points[-1], service='WhatsApp')]):
@@ -405,7 +798,7 @@ with tempfile.TemporaryDirectory(prefix='nchat-current-ui-') as temporary:
     check('Online periods' in frames[0], 'Person table missing its heading')
     check(any('DATE' in frame and 'START' in frame and 'DURATION' in frame and 'SERVICE' in frame
               for frame in frames), 'Wide table lacks meaningful column headings')
-    check(any('~15m' in frame and 'Not recorded' in frame and 'WhatsApp' in frame for frame in frames),
+    check(any('~15m' in frame and 'No end observed' in frame and 'WhatsApp' in frame for frame in frames),
           'History rows hide known durations or unknown ends')
     check('~ = estimated duration' in frames[-1] and 'q/Esc Back' in frames[-1]
           and 'of 2 entries' in frames[-1], 'History lacks interpretation, position or exit controls')
@@ -429,17 +822,23 @@ with tempfile.TemporaryDirectory(prefix='nchat-current-ui-') as temporary:
         app.browse_current(window, args)
     frames = ['\n'.join(value[0] for _, value in sorted(frame.items())) for frame in window.frames]
     check(any('Online periods' in frame for frame in frames), 'Enter does not open the online table')
-    check('Latest status' in frames[-1], 'Back from the table does not restore the list')
-    for colour_setup in ('disabled', 'unsupported'):
-        window = Window(['q'], 80)
-        environment = {'NO_COLOR': '1'} if colour_setup == 'disabled' else {}
-        failure = AssertionError('NO_COLOR ignored') if colour_setup == 'disabled' else curses.error('synthetic unsupported colour')
-        with patch.dict(os.environ, environment, clear=True), patch.object(curses, 'curs_set'), patch.object(curses, 'has_colors', return_value=True), patch.object(curses, 'start_color', side_effect=failure):
-            app.browse_current(window, args)
+    check('Latest reported status' in frames[-1], 'Back from the table does not restore the list')
+    check('Auto-refresh · updated' in frames[1], 'History does not say it refreshes automatically')
+    # No colour at all, NO_COLOR or not: the screens never touch colour
+    # state (the real-terminal checks also scan the output for colour SGR).
+    for environment in ({'NO_COLOR': '1'}, {}):
+        colour_calls = {name: patch.object(curses, name, side_effect=AssertionError(name + ' called'))
+                        for name in ('start_color', 'use_default_colors', 'init_pair', 'color_pair')}
+        with patch.dict(os.environ, environment), patch.object(curses, 'curs_set'), \
+             contextlib.ExitStack() as stack:
+            for patcher in colour_calls.values():
+                stack.enter_context(patcher)
+            app.browse_current(Window(['\n', 'q', 'q'], 80), args)
+            app.pick_person_link(Window(['\x1b'], 80), alex_person, people)
     window = Window(['j', 'r', 'q'], 80)
     with patch.object(curses, 'curs_set'), patch.object(curses, 'has_colors', return_value=False):
         app.browse_current(window, args)
-    check(window.frames[1][18][0] == window.frames[2][18][0], 'Refresh moved the selected contact')
+    check(panel_title(window.frames[1]) == panel_title(window.frames[2]) != '', 'Refresh moved the selected contact')
     window = Window(['r', 'q'], 80)
     loads = iter([contacts, OSError('synthetic refresh failure')])
     def fail_refresh(_):
@@ -448,8 +847,84 @@ with tempfile.TemporaryDirectory(prefix='nchat-current-ui-') as temporary:
         return value
     with patch.object(app, 'current_contacts', side_effect=fail_refresh), patch.object(curses, 'curs_set'), patch.object(curses, 'has_colors', return_value=False):
         app.browse_current(window, args)
-    check('retry' in window.frames[1][21][0], 'Refresh failure has no recovery action')
-    check('Alex' in window.frames[1][18][0], 'Refresh failure destroyed the last good view')
+    check('retry' in note_line(window.frames[1]), 'Refresh failure has no recovery action')
+    check('Alex' in panel_title(window.frames[1]), 'Refresh failure destroyed the last good view')
+    # A dead terminal fails input instantly; a timeout takes the full second.
+    for screen in ('list', 'history', 'picker'):
+        window = Window([curses.error('hung up')] * 40, 80)
+        try:
+            with patch.object(curses, 'curs_set'):
+                if screen == 'list':
+                    app.browse_current(window, args)
+                elif screen == 'history':
+                    app.browse_person(window, args, alex_person)
+                else:
+                    app.pick_person_link(window, alex_person, people)
+            check(False, 'Instant input failures did not end the %s screen' % screen)
+        except app.TerminalLost:
+            pass
+        check(len(window.frames) < 40, 'The %s screen redrew after its terminal was lost' % screen)
+    window = Window([curses.error('timeout')] * 40 + ['q'], 80)
+    with patch.object(curses, 'curs_set'), patch.object(app.time, 'monotonic', side_effect=iter(range(0, 100000, 1))):
+        app.browse_current(window, args)  # Slow timeouts are normal idle ticks.
+    # While the terminal is too small, only resize, Back and quit work.
+    window = Window(['\n', 'j', '/', 'x', curses.KEY_RESIZE, 'q'], 80, 8)
+    with patch.object(curses, 'curs_set'), patch.object(app, 'browse_person') as history:
+        app.browse_current(window, args)
+    check(not history.called, 'Enter opened history behind the Enlarge terminal screen')
+    check(all('Enlarge terminal' in frame[0][0] and len(frame) == 1 for frame in window.frames),
+          'Keys changed the screen while it was too small')
+    window = Window(['j', 'G', 'r', 'R', '\n', 'q'], 80, 8)
+    with patch.object(app, 'person_intervals', return_value=[]) as reload:
+        app.browse_person(window, args, alex_person)
+    check(reload.call_count == 1, 'Refresh worked behind the Enlarge terminal screen')
+    check(all(frame[0][0].startswith('q Back') and len(frame) == 1 for frame in window.frames),
+          'History keys changed the screen while it was too small')
+    window = Window(['a', '\n', 'x', '\x1b'], 80, 6)
+    check(app.pick_person_link(window, alex_person, people) is None, 'Enter linked behind the Enlarge terminal screen')
+    check(all('Enlarge terminal' in frame[0][0] for frame in window.frames), 'Small picker is not explained')
+    # A permanently malformed line gives a stable note and no reparse loop.
+    with tempfile.TemporaryDirectory(prefix='nchat-skipped-') as skipped_root:
+        skipped_dir = Path(skipped_root) / 'presence'
+        skipped_dir.mkdir()
+        (skipped_dir / ('history.' + 'Telegram_skip'.encode().hex() + '.jsonl')).write_bytes(
+            (json.dumps(dict(ts=now - 30_000, u='100', on=0, seen=now - 60_000)) + '\n'
+             + '{"ts": "not a number", "u": "100"}\n').encode() + b'\xff\xfe\n')
+        skipped_args = argparse.Namespace(**dict(vars(args), dir=str(skipped_dir), appdir=skipped_root))
+        clock = Clock()
+        window = Window([clock.after(1.5, curses.KEY_RESIZE)] * 4 + ['q'], 80)
+        real_people = app.current_people
+        with patch.object(app, 'current_people', side_effect=real_people) as reloads, \
+             patch.object(app.time, 'monotonic', clock), patch.object(curses, 'curs_set'):
+            app.browse_current(window, skipped_args)
+        notes = [note_line(frame) for frame in window.frames]
+        check(reloads.call_count == 1, 'A malformed line makes the viewer reparse every second')
+        check(all('Some records were skipped' in note and 'retry' not in note for note in notes),
+              'A malformed line does not give a stable skipped-records note: %r' % notes[-1])
+        window = Window(['q'], 80)
+        with patch.object(app.time, 'monotonic', Clock()):
+            app.browse_person(window, skipped_args, app.current_people(skipped_args)[0])
+        check('Some records were skipped' in window.frames[0][2][0] and 'retry' not in window.frames[0][2][0],
+              'History does not report skipped records stably')
+    # Action notes stay readable through error refreshes, then clear.
+    clock = Clock()
+    window = Window(['u', clock.after(1, curses.KEY_RESIZE), clock.after(1, 'k'),
+                     clock.after(2, curses.KEY_RESIZE), clock.after(0.5, 'k'),
+                     'u', clock.after(9, curses.KEY_RESIZE), 'q'], 80)
+    with patch.object(app, 'current_people', return_value=people), \
+         patch.object(app, 'presence_revision', side_effect=[('first',)] + [OSError('synthetic read failure')] * 50), \
+         patch.object(app.time, 'monotonic', clock), patch.object(curses, 'curs_set'):
+        app.browse_current(window, args)
+    notes = [note_line(frame) for frame in window.frames]
+    action = 'no manual links'
+    check('retry' in notes[-1], 'Read failure is not reported')
+    check(all(action in note for note in notes[1:5]),
+          'An action note vanished within its minimum lifetime during error refreshes: %r' % notes[1:5])
+    check(action not in notes[5] and 'retry' in notes[5], 'A stale action note stayed after a later key')
+    check(action in notes[6] and action not in notes[7], 'An action note never expires by itself')
+    help_checks(args, people, alex_person)
+    layout_checks(args)
+    picker_checks()
     # Idle ticks inspect metadata but do not reparse unchanged history.
     window = Window([curses.KEY_RESIZE, curses.KEY_RESIZE, 'q'], 120)
     with patch.object(app, 'current_people', return_value=people) as reloads, \
@@ -464,7 +939,7 @@ with tempfile.TemporaryDirectory(prefix='nchat-current-ui-') as temporary:
          patch.object(app.time, 'monotonic', side_effect=iter(range(1000))), \
          patch.object(curses, 'curs_set'):
         app.browse_current(window, args)
-    check(reloads.call_count == 2 and 'Live updates' in window.frames[2][21][0],
+    check(reloads.call_count == 2 and note_line(window.frames[2]) == ' ' + app.IDLE_NOTE,
           'Automatic retry needs another file change to recover after a temporary read failure')
     inserted = dict(people[0], key=(('Telegram_new', '9000'),), name='A new person')
     window = Window(['j', 'q'], 120)
@@ -473,7 +948,7 @@ with tempfile.TemporaryDirectory(prefix='nchat-current-ui-') as temporary:
          patch.object(app.time, 'monotonic', side_effect=iter(range(1000))), \
          patch.object(curses, 'curs_set'):
         app.browse_current(window, args)
-    check(people[1]['name'] in window.frames[1][18][0], 'Automatic updates change the selected person')
+    check(people[1]['name'] in panel_title(window.frames[1]), 'Automatic updates change the selected person')
     window = Window(['j', 'q'], 120)
     many = [dict(crossing, start_ts=crossing['start_ts'] - index * 3600_000) for index in range(30)]
     inserted = dict(crossing, start_ts=crossing['start_ts'] + 3600_000)
@@ -505,6 +980,7 @@ with tempfile.TemporaryDirectory(prefix='nchat-current-ui-') as temporary:
                             capture_output=True, text=True, timeout=3)
     check(result.returncode == 0 and 'TELEGRAM' in result.stdout and '\x1b' not in result.stdout,
           'Piped default output needs a terminal or includes ANSI controls')
+    cli_checks(args)
     # A larger cache still keeps only one state per contact while ignoring re-affirmations.
     path = directory / ('history.' + 'Telegram_fixture'.encode().hex() + '.jsonl')
     with path.open('a') as stream:
@@ -529,12 +1005,15 @@ with tempfile.TemporaryDirectory(prefix='nchat-current-ui-') as temporary:
     check(len(combined) == 1 and len(combined[0]['members']) == 2, 'A matching phone did not produce one person')
     check(app.service_contact(combined[0], 'Telegram')['record']['on'] == 1,
           'Telegram observation was overwritten by WhatsApp')
-    check('Unconfirmed' in app.service_summary(combined[0], 'Telegram', now, 40)
-          and 'Online' in app.service_summary(combined[0], 'WhatsApp', now, 40),
+    check('Was online' in app.service_summary(combined[0], 'Telegram', now, 40)
+          and 'Reported online' in app.service_summary(combined[0], 'WhatsApp', now, 40),
           'Service columns conflate stale and fresh online reports')
-    for width in (44, 64, 80, 120):
+    # One row with two service columns once both values fit whole; cards before that.
+    for width, rows in ((44, 3), (64, 3), (79, 1), (120, 1), (215, 1)):
         paired = app.current_lines(combined, width, now)
-        check(len(paired) == 1 and paired[0][0].count('│') == 2, 'Wide view is not one row with two service columns')
+        check(len(paired) == rows and all('…' not in text for text, _, _ in paired),
+              'Wrong layout or cut values at %d columns: %r' % (width, paired))
+        check(rows == 3 or paired[0][0].count('│') == 2, 'Wide view is not one row with two service columns')
     check('—' in app.service_summary(people[0], 'WhatsApp', now, 30), 'Missing service is shown as offline')
     for value in ['+44••••123', '+44∙∙123', '12345678@lid', '1234', '++447700900123']:
         check(not app.contact_phone(value), 'Masked or opaque identifier became a matching phone')
@@ -555,7 +1034,7 @@ with tempfile.TemporaryDirectory(prefix='nchat-current-ui-') as temporary:
         linked = app.current_people(link_args)
         check(len(linked) == 1 and linked[0]['manual'], 'Confirmed picker selection was not saved')
         check(link_path.stat().st_mode & 0o777 == 0o600, 'Manual identity preferences are not private')
-        check(any('Contacts linked locally' in frame.get(21, ('', 0))[0] for frame in window.frames), 'Link completion feedback missing')
+        check(any('Contacts linked locally' in note_line(frame) for frame in window.frames), 'Link completion feedback missing')
         with contextlib.redirect_stdout(io.StringIO()) as output:
             app.print_current(link_args)
         check(output.getvalue().count('Alex Smith') == 1, 'Plain output repeats a confirmed person')
@@ -673,7 +1152,7 @@ with tempfile.TemporaryDirectory(prefix='nchat-current-ui-') as temporary:
     with patch.object(app, 'current_contacts', return_value=[by_name['Jamie']]):
         hydrated = app.current_people(phone_args)
     counterpart = app.service_contact(hydrated[0], 'WhatsApp')
-    check(counterpart and counterpart['record'] is None and app.current_fields(counterpart, now)[0] == 'No report',
+    check(counterpart and counterpart['record'] is None and app.status_label(counterpart, now) == 'No report',
           'Linked unsampled contact is missing or claims an observation')
     with contextlib.redirect_stdout(io.StringIO()) as output:
         app.print_current(phone_args)
@@ -681,14 +1160,60 @@ with tempfile.TemporaryDirectory(prefix='nchat-current-ui-') as temporary:
     with patch.object(app, 'current_contacts', return_value=[
         dict(contacts[0], key=('Telegram_pages', str(index)), identifier=str(index),
              name='Person%02d' % index, phone='') for index in range(30)]):
-        for width, expected in [(80, 'Person14'), (40, 'Person04')]:
+        # 24 rows: 13 table rows fit above the panel; cards fit 4 people.
+        for width, expected in [(80, 'Person13'), (40, 'Person04')]:
             window = Window([curses.KEY_NPAGE, 'q'], width)
             with patch.object(curses, 'curs_set'), patch.object(curses, 'has_colors', return_value=False):
                 app.browse_current(window, args)
-            check(expected in window.frames[1][18][0], 'Paging uses physical lines instead of people')
+            check(expected in panel_title(window.frames[1]), 'Paging uses physical lines instead of people')
+            rows = [y for y, (text, _) in window.frames[1].items() if 4 <= y < panel_row(window.frames[1])]
+            check(panel_row(window.frames[1]) == max(rows) + 2 and not window.frames[1].get(max(rows) + 1, ('', 0))[0].strip(),
+                  'A full list does not leave room for the panel after one blank line')
     terminal_check(args, 80, linking=True)
 
+def hang_up_check(guard_only=False):
+    """Closing the terminal ends the viewer even when SIGHUP is ignored."""
+    with tempfile.TemporaryDirectory(prefix='nchat-hangup-') as temporary:
+        directory = Path(temporary) / 'presence'
+        directory.mkdir()
+        path = directory / ('history.' + 'Telegram_hup'.encode().hex() + '.jsonl')
+        path.write_text(json.dumps(dict(ts=int(time.time() * 1000), u='100', on=1, seen=-1)) + '\n')
+        command = [sys.executable, str(SCRIPT), '--no-names', '--dir', str(directory)]
+        if guard_only:  # Disable the SIGHUP handler to exercise the input guard alone.
+            command = [sys.executable, '-c',
+                       'import runpy,sys,signal; signal.signal = lambda *a: None; '
+                       'sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name="__main__")'] + command[1:]
+        child, master = pty.fork()
+        if child == 0:
+            os.environ['TERM'] = 'xterm-256color'
+            signal.signal(signal.SIGHUP, signal.SIG_IGN)  # As a detached Screen session can.
+            fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack('HHHH', 24, 100, 0, 0))
+            os.execv(sys.executable, command)
+        output = bytearray()
+        deadline = time.monotonic() + 4
+        while b'Latest' not in output and time.monotonic() < deadline:
+            if select.select([master], [], [], .05)[0]:
+                output.extend(os.read(master, 65536))
+        check(b'Latest' in output, 'Hang-up fixture did not open the viewer')
+        os.close(master)
+        started = time.monotonic()
+        status = None
+        while time.monotonic() - started < 4:
+            pid, status = os.waitpid(child, os.WNOHANG)
+            if pid:
+                break
+            time.sleep(.05)
+        else:
+            os.kill(child, signal.SIGKILL)
+            os.waitpid(child, 0)
+            check(False, 'Viewer kept running after its terminal hung up' + (' (input guard)' if guard_only else ''))
+        check(os.waitstatus_to_exitcode(status) == 0, 'Viewer did not exit cleanly after hang-up: %r' % status)
+        return time.monotonic() - started
+
+
 terminal_live_check()
+hang_up_times = [hang_up_check(), hang_up_check(guard_only=True)]
 print('PASS: status and open history reload new records while idle in a real terminal')
 print('PASS: paired service columns, phone matching, manual link/cancel/unlink, private atomic/concurrent preferences, freshness, names, navigation, resize and legacy current-view checks; synthetic data only')
+print('PASS: viewer exits after terminal hang-up with SIGHUP ignored (handler %.2fs, input guard %.2fs)' % tuple(hang_up_times))
 print('Synthetic 10,000-record refresh: %.3fs; source files unchanged' % elapsed)
