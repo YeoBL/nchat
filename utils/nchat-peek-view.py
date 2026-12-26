@@ -504,6 +504,24 @@ def key_action(key):
             'd': 'download', '/': 'find', 'n': 'next', 'N': 'previous'}.get(key)
 
 
+HELP_KEYS_TOGGLE = ('?', curses.KEY_F1)
+
+
+def edit_prompt(entered, key):
+    """One key in the Find prompt: (new text, None | 'apply' | 'cancel')."""
+    if key in ('\n', '\r', curses.KEY_ENTER):
+        return entered, 'apply'
+    if key == '\x1b':
+        return entered, 'cancel'
+    if key in ('\x7f', '\b', curses.KEY_BACKSPACE):
+        return entered[:-1], None
+    if key == '\x15':  # Ctrl-U clears the prompt
+        return '', None
+    if isinstance(key, str) and key.isprintable() and len(entered) < 200:
+        return entered + key, None
+    return entered, None
+
+
 def set_escdelay():
     # Esc goes back, so it must not wait ncurses' default second for a sequence.
     if hasattr(curses, 'set_escdelay') and 'ESCDELAY' not in os.environ:
@@ -686,7 +704,7 @@ def viewer(win, title, messages, sizes, back='Back'):
             if at_end:
                 top = max(0, len(lines)-max(1, win.getmaxyx()[0]-2))
             continue
-        if key == '\\x03':
+        if key_action(key) == 'quit':
             raise KeyboardInterrupt
         if small:
             # Only resizing or leaving work until the terminal is big enough.
@@ -694,30 +712,20 @@ def viewer(win, title, messages, sizes, back='Back'):
                 return
             continue
         if mode == 'help':
-            if key in ('q', '\\x1b', '?', curses.KEY_F1):
+            if key in HELP_KEYS_TOGGLE + ('q', '\x1b'):
                 mode = 'read'
             continue
         if mode == 'find':
-            if key in ('\\n', '\\r', curses.KEY_ENTER):
-                mode, query = 'read', entered
-                key = 'n'
-            elif key == '\\x1b':
+            entered, done = edit_prompt(entered, key)
+            if done == 'cancel':
                 mode = 'read'
+            if done != 'apply':
                 continue
-            elif key in ('\\x7f', '\\b', curses.KEY_BACKSPACE):
-                entered = entered[:-1]
-                continue
-            elif key == '\\x15':  # Ctrl-U clears the prompt
-                entered = ''
-                continue
-            elif isinstance(key, str) and key.isprintable() and len(entered) < 200:
-                entered += key
-                continue
-            else:
-                continue
+            mode, query = 'read', entered
+            key = 'n'
         note = ''
         action = key_action(key)
-        if key in ('?', curses.KEY_F1):
+        if key in HELP_KEYS_TOGGLE:
             mode = 'help'
             continue
         if action == 'back':
@@ -1037,6 +1045,13 @@ def round_trip_self_test():
     assert key_action('\n') is None and key_action(curses.KEY_ENTER) is None
     assert key_action(curses.KEY_F9) == key_action('G') == key_action(curses.KEY_END) == 'newest'
     assert key_action(' ') == 'page-down' and key_action('b') == 'page-up'
+    assert '\x1b' in HELP_KEYS_TOGGLE + ('q', '\x1b') and curses.KEY_F1 in HELP_KEYS_TOGGLE
+    assert edit_prompt('abc', '\n') == ('abc', 'apply') == edit_prompt('abc', curses.KEY_ENTER)
+    assert edit_prompt('abc', '\r') == ('abc', 'apply')
+    assert edit_prompt('abc', '\x1b') == ('abc', 'cancel')
+    assert edit_prompt('abc', '\x7f') == edit_prompt('abc', curses.KEY_BACKSPACE) == ('ab', None)
+    assert edit_prompt('abc', '\x15') == ('', None) and edit_prompt('ab', 'c') == ('abc', None)
+    assert edit_prompt('ab', curses.KEY_F9) == ('ab', None) and edit_prompt('ab', '\x07') == ('ab', None)
     assert key_action('j') == key_action(curses.KEY_DOWN) == 'down'
     # The loop returns to the picker with the last query and the chat just viewed.
     chat_a = {'database':'/a','chatId':'1','name':'A','service':'WhatsApp'}
