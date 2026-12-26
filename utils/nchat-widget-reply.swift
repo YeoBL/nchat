@@ -31,7 +31,7 @@ enum PollLoadOutcome {
 
 enum WidgetReplyBridge {
     // Mark-read failures must not reuse the composer's "Draft kept" wording.
-    static let markReadNotRunning = "Couldn't mark messages as read. Start nchat and try again."
+    static let markReadNotRunning = "Start nchat to mark messages as read."
 
     static func backendRunning(configRoot: String) -> Bool {
         guard let marker = secureRead(configRoot + "/widget-replies/server") else { return false }
@@ -94,24 +94,49 @@ enum WidgetReplyBridge {
 
     // nchat accepts at most this many IDs per read request.
     static let markReadBatchSize = 100
-    static let markReadPartialFailure = "Marked some messages as read; the rest failed. Check the chat in nchat before retrying."
-    static let markReadPartialUnknown = "Marked some messages as read; the rest weren't confirmed. Check the chat in nchat before retrying."
+    // The server reports "failed" if *any* per-message request failed.
+    // It does not identify which other receipts went through.
+    static let markReadPossiblePartial = "Some messages may have been marked read. Check the chat in nchat before retrying."
 
-    // Batches run in order and the first failure stops the run, so a later
-    // failure means earlier batches were already marked: say so honestly.
+    // Ask again before each dispatch. nil means offline, an empty set means
+    // that none of the original IDs are listed any more.
     static func markRead(cachePath: String, chatID: String, messageIDs: [String],
+                         eligibleIDs: (() -> Set<String>?)? = nil,
                          submitBatch: (([String]) -> ReplyOutcome)? = nil) -> ReplyOutcome {
         guard !messageIDs.isEmpty else { return .failed("No messages to mark as read.") }
-        guard messageIDs.allSatisfy({ !$0.isEmpty && !$0.contains("\n") }) else { return .failed("Invalid message identifier.") }
+        guard Set(messageIDs).count == messageIDs.count,
+              messageIDs.allSatisfy({ !$0.isEmpty && !$0.contains("\n") }) else { return .failed("Invalid message identifier.") }
         let send = submitBatch ?? { batch in
             submit(cachePath: cachePath, chatID: chatID, referenceID: batch.joined(separator: "\n"), text: "mark-read", markRead: true)
         }
-        for offset in stride(from: 0, to: messageIDs.count, by: markReadBatchSize) {
-            let outcome = send(Array(messageIDs[offset..<min(offset + markReadBatchSize, messageIDs.count)]))
-            if case .accepted = outcome { continue }
-            if offset == 0 { return outcome }
-            if case .unknown = outcome { return .failed(markReadPartialUnknown) }
-            return .failed(markReadPartialFailure)
+        var accepted = 0
+        func stopped(_ detail: String, attempted: Int = 0) -> ReplyOutcome {
+            let unattempted = messageIDs.count - accepted - attempted
+            let prefix = accepted == 0 ? "" : "\(accepted) read request\(accepted == 1 ? "" : "s") accepted. "
+            let skipped = unattempted == 0 ? "" : "\(unattempted) not attempted. "
+            return .failed(prefix + skipped + detail)
+        }
+
+        var remaining = messageIDs
+        while !remaining.isEmpty {
+            if let eligibleIDs = eligibleIDs {
+                guard let listed = eligibleIDs() else { return stopped(markReadNotRunning) }
+                remaining.removeAll { !listed.contains($0) }
+                if remaining.isEmpty { break }
+            }
+            let batch = Array(remaining.prefix(markReadBatchSize))
+            switch send(batch) {
+            case .accepted:
+                accepted += batch.count
+                remaining.removeFirst(batch.count)
+            case .failed(let detail):
+                return stopped(detail, attempted: batch.count)
+            case .unknown:
+                return stopped("Result unknown for \(batch.count). Check the chat in nchat before retrying.", attempted: batch.count)
+            }
+        }
+        guard accepted == messageIDs.count else {
+            return stopped("Skipped messages are no longer listed.")
         }
         return .accepted
     }
@@ -196,7 +221,7 @@ enum WidgetReplyBridge {
                 }
                 return .accepted
             case "failed": return .failed(pollAction != nil ? "Couldn't complete the poll action. Refresh results and try again." :
-                (markRead ? "Couldn't mark every message as read. Please retry." : "nchat reported a send failure. Draft kept."))
+                (markRead ? markReadPossiblePartial : "nchat reported a send failure. Draft kept."))
             case "rejected": return .failed(pollAction != nil ? "This poll is unavailable. Reopen the preview and retry." :
                 (markRead ? "Read request rejected. Reopen the widget and retry." : "Message rejected before sending. Reopen the chat preview and try again."))
             default: break
