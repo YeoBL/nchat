@@ -50,6 +50,7 @@ From the third panel round (`plan-v2`) and the user's choices. Settings are list
 | Change | Access / effect | Implementation commit | Verification / limits |
 |---|---|---|---|
 | Widget icon shows which service the unreads come from | Automatic. Green means every unread chat is WhatsApp, blue means every one is Telegram, purple means both. Favourite unreads keep the amber icon. No unreads, offline and cache errors keep the plain icon. | [0f9d41a7](https://github.com/YeoBL/nchat/commit/0f9d41a7) | Widget build, self-tests and layout checks pass, including a new colour-mapping test. |
+| Softer widget icon colours | Automatic. WhatsApp-only unreads show a soft green bubble (`#57C485`), Telegram-only a light blue bubble (`#7CC4FF`) and both services a double bubble, one green and one blue, instead of purple. Favourite unreads show a softer amber (`#FFC857`), which the popover ★ also uses. Light appearance uses darker variants (`#1E8A4E`, `#1F6FD1`, `#A65E00`). | [66297d68](https://github.com/YeoBL/nchat/commit/66297d68) | Widget build, self-tests and layout checks pass, including a new check of the dark and light values. The palette was chosen by a multi-model panel from real-size renders on the sampled steel-blue and near-black menu bars. Contrast against a mid-blue translucent bar remains below 3:1 for every coloured icon, as it was before. |
 
 ## Keyboard and interface overhaul — 26 December 2026
 

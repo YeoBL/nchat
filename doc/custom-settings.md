@@ -98,10 +98,12 @@ or `Favourites` and add the chats you want highlighted. nchat picks up folder
 and list updates automatically while connected. The widget's existing unread
 filters still apply, including for muted chats.
 
-Otherwise the icon colour shows where the unread messages come from: green
-when they are all from WhatsApp, blue when they are all from Telegram and
-purple when both have unread messages. It stays plain when nothing is unread,
-when nchat is offline or when the cache can't be read.
+Otherwise the icon colour shows where the unread messages come from: a soft
+green bubble when they are all from WhatsApp, a light blue bubble when they
+are all from Telegram and a double bubble, one green and one blue, when both
+have unread messages. It stays plain when nothing is unread, when nchat is
+offline or when the cache can't be read. In light appearance the same colours
+are darker so they stay visible on a pale menu bar.
 
 ## Join and leave events
 
