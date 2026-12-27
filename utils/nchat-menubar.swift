@@ -466,14 +466,14 @@ final class Reader {
     }
 }
 
-// First tooltip line: what the icon's colour means (see unreadStatusColour).
+// First tooltip line: what the icon's colour means (see unreadStatusColours).
 func colourLegend(_ state: Snapshot) -> String? {
-    guard unreadStatusColour(state) != nil else { return nil }
+    guard unreadStatusColours(state) != nil else { return nil }
     if state.hasFavouriteUnread { return "Amber · a favourite chat has unread messages" }
     switch state.unreadServices {
     case ["WhatsApp"]: return "Green · unread messages from WhatsApp"
     case ["Telegram"]: return "Blue · unread messages from Telegram"
-    default: return "Purple · unread messages from WhatsApp and Telegram"
+    default: return "Green and blue · unread messages from WhatsApp and Telegram"
     }
 }
 
@@ -490,19 +490,37 @@ func menuLines(_ snapshot: Snapshot) -> [String] {
     }
 }
 
+// Softened status colours, chosen by a design panel on 27 Dec 2026: the system
+// green read as neon and the system blue nearly vanished on a blue-tinted bar.
+// Dark-appearance values are light enough to read on a translucent bar; the
+// light-appearance values are darker so they hold on a pale bar.
+func statusColour(dark: UInt32, light: UInt32) -> NSColor {
+    func rgb(_ v: UInt32) -> NSColor {
+        NSColor(srgbRed: CGFloat(v >> 16 & 0xff) / 255, green: CGFloat(v >> 8 & 0xff) / 255, blue: CGFloat(v & 0xff) / 255, alpha: 1)
+    }
+    let darkColour = rgb(dark), lightColour = rgb(light)
+    return NSColor(name: nil) { $0.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? darkColour : lightColour }
+}
+let whatsAppStatusColour = statusColour(dark: 0x57C485, light: 0x1E8A4E)
+let telegramStatusColour = statusColour(dark: 0x7CC4FF, light: 0x1F6FD1)
+let favouriteStatusColour = statusColour(dark: 0xFFC857, light: 0xA65E00) // "Amber"; also the popover ★.
+
 // Favourite unreads stay amber. Otherwise green means only WhatsApp, blue only
-// Telegram and purple both. No unreads, offline and errors keep the template icon.
-func unreadStatusColour(_ state: Snapshot) -> NSColor? {
-    if state.hasFavouriteUnread { return .systemOrange }
+// Telegram, and both services show a green-and-blue double bubble. No unreads,
+// offline and errors keep the template icon.
+func unreadStatusColours(_ state: Snapshot) -> [NSColor]? {
+    if state.hasFavouriteUnread { return [favouriteStatusColour] }
     let services = state.unreadServices
     if services.isEmpty { return nil }
-    if services == ["WhatsApp"] { return .systemGreen }
-    if services == ["Telegram"] { return .systemBlue }
-    return .systemPurple
+    if services == ["WhatsApp"] { return [whatsAppStatusColour] }
+    if services == ["Telegram"] { return [telegramStatusColour] }
+    return [whatsAppStatusColour, telegramStatusColour]
 }
 
 func unreadStatusImage(_ state: Snapshot) -> NSImage? {
+    let colours = unreadStatusColours(state)
     let symbol = state.syncOffline || state.error != nil ? "exclamationmark.bubble" :
+        colours?.count == 2 ? "bubble.left.and.bubble.right.fill" :
         (state.total > 0 ? "bubble.left.fill" : "bubble.left")
     let services = state.unreadServices
     let description = state.hasFavouriteUnread ? "Unread from a favourite chat" :
@@ -510,8 +528,8 @@ func unreadStatusImage(_ state: Snapshot) -> NSImage? {
         services == ["Telegram"] ? "nchat unread Telegram messages" :
         services.isEmpty ? "nchat unread messages" : "nchat unread WhatsApp and Telegram messages"
     let image = NSImage(systemSymbolName: symbol, accessibilityDescription: description)
-    if let colour = unreadStatusColour(state) {
-        let coloured = image?.withSymbolConfiguration(.init(paletteColors: [colour]))
+    if let colours = colours {
+        let coloured = image?.withSymbolConfiguration(.init(paletteColors: colours))
         coloured?.isTemplate = false
         if let coloured = coloured { return coloured }
     }
@@ -1184,7 +1202,7 @@ final class UnreadPopoverController: NSViewController, NSTextViewDelegate {
             if isFavourite {
                 let star = NSImageView(frame: NSRect(x: 50 + nameWidth + 3, y: 14, width: 13, height: 13))
                 star.image = NSImage(systemSymbolName: "star.fill", accessibilityDescription: nil)
-                star.contentTintColor = .systemOrange // The amber menu-bar colour.
+                star.contentTintColor = favouriteStatusColour // The amber menu-bar colour.
                 button.addSubview(star)
             }
             label("\(chat.count) unread · \(chat.service)", x: 50, y: 32, width: width - 135, size: 12, secondary: true, parent: button)
@@ -2807,32 +2825,45 @@ func selfTest() throws {
     try dismissReader.clear(selected)
     expect(dismissReader.snapshot().chats.map { $0.id } == ["two"])
     expect(!dismissReader.snapshot().hasFavouriteUnread)
-    expect(unreadStatusColour(dismissReader.snapshot()) == .systemBlue) // Only Telegram's "two" remains.
+    expect(unreadStatusColours(dismissReader.snapshot()) == [telegramStatusColour]) // Only Telegram's "two" remains.
     print("PASS: favourite unread badge updates with membership and dismissal; archived and offline states stay normal")
     let wa = UnreadChat(id: "w", name: "W", service: "WhatsApp", count: 1, latest: 1, cachePath: "wa")
     let tg = UnreadChat(id: "t", name: "T", service: "Telegram", count: 2, latest: 2, cachePath: "tg")
     let readTg = UnreadChat(id: "r", name: "R", service: "Telegram", count: 0, latest: 3, cachePath: "tg")
     var favouriteWa = wa; favouriteWa.isFavourite = true
-    expect(unreadStatusColour(Snapshot(chats: [])) == nil)
+    expect(unreadStatusColours(Snapshot(chats: [])) == nil)
     expect(unreadStatusImage(Snapshot(chats: []))?.isTemplate == true)
-    expect(unreadStatusColour(Snapshot(chats: [wa])) == .systemGreen)
-    expect(unreadStatusColour(Snapshot(chats: [wa, readTg])) == .systemGreen) // Zero-count rows don't count.
-    expect(unreadStatusColour(Snapshot(chats: [tg])) == .systemBlue)
-    expect(unreadStatusColour(Snapshot(chats: [wa, tg])) == .systemPurple)
-    expect(unreadStatusColour(Snapshot(chats: [favouriteWa, tg])) == .systemOrange)
-    expect(unreadStatusColour(Snapshot(chats: [wa, tg], syncOffline: true)) == nil)
-    expect(unreadStatusColour(Snapshot(chats: [wa], error: "busy")) == nil)
+    expect(unreadStatusColours(Snapshot(chats: [wa])) == [whatsAppStatusColour])
+    expect(unreadStatusColours(Snapshot(chats: [wa, readTg])) == [whatsAppStatusColour]) // Zero-count rows don't count.
+    expect(unreadStatusColours(Snapshot(chats: [tg])) == [telegramStatusColour])
+    expect(unreadStatusColours(Snapshot(chats: [wa, tg])) == [whatsAppStatusColour, telegramStatusColour])
+    expect(unreadStatusImage(Snapshot(chats: [wa, tg]))?.accessibilityDescription == "nchat unread WhatsApp and Telegram messages")
+    expect(unreadStatusColours(Snapshot(chats: [favouriteWa, tg])) == [favouriteStatusColour])
+    expect(unreadStatusColours(Snapshot(chats: [wa, tg], syncOffline: true)) == nil)
+    expect(unreadStatusColours(Snapshot(chats: [wa], error: "busy")) == nil)
     expect(unreadStatusImage(Snapshot(chats: [tg]))?.isTemplate == false)
     expect(menuLines(Snapshot(chats: [wa])).first == "Green · unread messages from WhatsApp")
     expect(menuLines(Snapshot(chats: [tg])).first == "Blue · unread messages from Telegram")
-    expect(menuLines(Snapshot(chats: [wa, tg])).first == "Purple · unread messages from WhatsApp and Telegram")
+    expect(menuLines(Snapshot(chats: [wa, tg])).first == "Green and blue · unread messages from WhatsApp and Telegram")
     expect(menuLines(Snapshot(chats: [tg, favouriteWa])) == ["Amber · a favourite chat has unread messages",
         "1 · W — WhatsApp · Favourite", "2 · T — Telegram"]) // Favourites listed first, as in the popover.
     expect(menuLines(Snapshot(chats: [wa, tg], syncOffline: true)).first == "nchat is not running — unread count may be out of date")
     expect(menuLines(Snapshot(chats: [wa], error: "busy")).first == "Cache unavailable — retrying")
     expect(menuLines(Snapshot(chats: [readTg])) == ["0 · R — Telegram"]) // No colour, no legend.
-    print("PASS: status tooltip's first line names the colour meaning (amber, green, blue, purple); per-chat lines follow, favourites first")
-    print("PASS: menu-bar icon is green for WhatsApp-only, blue for Telegram-only, purple for both; favourites stay amber; empty/offline/error stay plain")
+    func hex(_ colour: NSColor, _ name: NSAppearance.Name) -> String {
+        var out = ""
+        NSAppearance(named: name)!.performAsCurrentDrawingAppearance {
+            let c = colour.usingColorSpace(.sRGB)!
+            out = String(format: "%02X%02X%02X", Int((c.redComponent * 255).rounded()), Int((c.greenComponent * 255).rounded()), Int((c.blueComponent * 255).rounded()))
+        }
+        return out
+    }
+    expect(hex(whatsAppStatusColour, .darkAqua) == "57C485" && hex(whatsAppStatusColour, .aqua) == "1E8A4E")
+    expect(hex(telegramStatusColour, .darkAqua) == "7CC4FF" && hex(telegramStatusColour, .aqua) == "1F6FD1")
+    expect(hex(favouriteStatusColour, .darkAqua) == "FFC857" && hex(favouriteStatusColour, .aqua) == "A65E00")
+    print("PASS: softened status colours resolve to their dark and light values")
+    print("PASS: status tooltip's first line names the colour meaning (amber, green, blue, green and blue); per-chat lines follow, favourites first")
+    print("PASS: menu-bar icon is green for WhatsApp-only, blue for Telegram-only, a green-and-blue double bubble for both; favourites stay amber; empty/offline/error stay plain")
     try expect(dismissReader.preview(selected).isEmpty)
     try expect(Data(contentsOf: URL(fileURLWithPath: path)) == cacheBeforeClear)
     let reopened = Reader(root: root.appendingPathComponent("history").path, checkBackend: false)
@@ -3147,7 +3178,7 @@ func selfTest() throws {
                otherHeading.frame.maxY <= rows(ui)[2].frame.minY)
         for row in rows(ui) {
             let favourite = row.chat!.isFavourite == true
-            let stars = row.subviews.compactMap { $0 as? NSImageView }.filter { $0.contentTintColor == .systemOrange }
+            let stars = row.subviews.compactMap { $0 as? NSImageView }.filter { $0.contentTintColor == favouriteStatusColour }
             assert(stars.count == (favourite ? 1 : 0))
             assert(row.accessibilityLabel()!.contains("Favourite") == favourite)
             if let star = stars.first {
@@ -3165,7 +3196,7 @@ func selfTest() throws {
                                    count: 1, latest: long.chats[0].latest, cachePath: "demo-wa", isFavourite: true)
         ui.state = long; ui.rebuild()
         let longRow = rows(ui)[0]
-        let longStar = longRow.subviews.compactMap { $0 as? NSImageView }.first { $0.contentTintColor == .systemOrange }!
+        let longStar = longRow.subviews.compactMap { $0 as? NSImageView }.first { $0.contentTintColor == favouriteStatusColour }!
         let ageLabel = longRow.subviews.compactMap { $0 as? NSTextField }.first { $0.frame.minX > 300 }!
         assert(longStar.frame.maxX < ageLabel.frame.minX) // Truncated name keeps its star visible.
     }
