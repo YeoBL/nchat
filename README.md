@@ -381,8 +381,8 @@ Specifies level of attachment prefetching:
 Recognized Telegram/WhatsApp view-once attachments override these settings:
 they show a view-once label without automatic downloads or inline thumbnails,
 even if the image is already cached. Select the message and press **Ctrl-V**
-to use the existing explicit attachment opener. The unread widget and
-`nchat-peek` keep these images hidden; they do not consume Ctrl-V themselves.
+to use the existing explicit attachment opener. The unread widget keeps
+these images hidden.
 Phone-only WhatsApp placeholders remain phone-only. This is preview opt-in,
 not new media recovery, receipt handling, or a guaranteed view-once lifecycle.
 Old Telegram cache entries that never stored the flag need a fresh service

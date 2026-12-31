@@ -16,6 +16,12 @@ share an implementation commit. Checks below describe the final integrated
 build, not a claim that every reconstructed intermediate backend snapshot was
 independently runnable. The widget snapshots were independently compiled.
 
+## macOS helpers — 1 January 2027
+
+| Change | Access / effect | Implementation commit | Verification / limits |
+|---|---|---|---|
+| Retired `nchat-peek` | Use nchat with read receipts off (F7) to browse chats without sending receipts. This mode makes the separate viewer unnecessary. The widget still uses `peek-downloads/` for download requests. | This commit | Installer regression and widget self-tests pass. |
+
 ## Companion apps follow-up — 27 December 2026
 
 Installed on 27 December 2026: the widget was restarted on the new build, and the presence and peek helpers were upgraded. Verification is synthetic only, with service limits noted below.

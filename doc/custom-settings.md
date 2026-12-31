@@ -50,15 +50,15 @@ To review an upgrade, use `sh utils/install-macos-helpers.sh --upgrade --dry-run
 Only unchanged files managed by this installer can be upgraded automatically;
 each replacement is backed up privately. Older unmanaged files or local edits
 are kept until you inspect their differences and explicitly name that target,
-for example `--upgrade --replace-reviewed nchat-peek`. Repeat
+for example `--upgrade --replace-reviewed nchat-image`. Repeat
 `--replace-reviewed NAME` for each separately reviewed helper or app bundle.
 Never use this option to discard custom helper code without reviewing it.
 Use repeatable `--only NAME` to limit installation or upgrades to those targets;
-for example `--upgrade --only nchat-peek --replace-reviewed nchat-peek`.
+for example `--upgrade --only nchat-image --replace-reviewed nchat-image`.
 Verified backups are stored under
 `$NCHAT_HELPER_PREFIX/.nchat-helper-install/backups` (normally
 `~/.local/.nchat-helper-install/backups`); keep the printed backup path for
-manual recovery. Python 3 is required by the installer and cached-chat browser.
+manual recovery. Python 3 is required by the installer.
 
 The installer reuses an existing `/Applications/nchat Unread.app` by default;
 otherwise the menu-bar app goes to `~/Applications`. Set
@@ -358,20 +358,7 @@ read receipts when F7 is off. Enter inserts a newline. Cut, Paste and Undo are
 available in the composer. Quit asks for confirmation when drafts exist.
 Accepted sends are not proof of delivery; service and connectivity limits apply.
 
-## Read-only chat peek
-
-Run `nchat-peek` to choose a cached chat; there is no launch key. The picker and viewer state that previewing sends no read receipts; the viewer
-shows **Preview · no read receipts**. In the viewer, Esc or q returns to
-the picker with its query and selection restored; Esc in the picker exits and
-Ctrl+C exits. F1 or ? opens help, and F9 jumps to the newest message.
-
-Use / to find text in the current chat. Search covers unwrapped message headers,
-quotes and text, highlights matches and fills in the last query. n/N move to the
-next/previous match and indicate when the search wraps. Enter applies a search;
-Esc cancels it. Cached content and explicit downloads remain subject to service
-availability.
-
-### Complete emoji in Kitty and GNU Screen
+## Complete emoji in Kitty and GNU Screen
 
 Install `nchat_emoji.py` and `nchat_terminal_auth.py` alongside the existing
 `nchat_badge.py` and `nchat_badge_auth.py` helpers in Kitty's configuration
@@ -394,7 +381,7 @@ disables Kitty glyph painting for troubleshooting. `NCHAT_KITTY_CONFIG_DIR`
 selects an alternative helper folder. This covers emoji sequences and combining
 accents, rather than being a general complex-script shaping engine.
 
-### Group mentions
+## Group mentions
 
 Press Option+2 in a group chat, type a member's name to filter, then press
 Enter to insert the mention. Consecutive selections are separated by spaces,

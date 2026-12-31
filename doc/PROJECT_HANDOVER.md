@@ -170,9 +170,8 @@ reads cached history and sends explicit actions through narrow filesystem IPC.
 | Widget UI, cache query and animation | `utils/nchat-menubar.swift` | Text selection, link attributes, poll panel, native event handling |
 | Swift action transport | `utils/nchat-widget-reply.swift` | Core `src/widgetreplies.h` and service acknowledgements |
 | Core widget actions | `src/widgetreplies.h` | Exact account/chat/message validation and provider callbacks |
-| Explicit cached attachment downloads | `src/peekdownloads.h` | Swift/Python requester and service file callbacks |
+| Explicit cached attachment downloads | `src/peekdownloads.h` | Requests from the widget and other local tools, handled by service file callbacks |
 | Image/video opener and thumbnails | `utils/nchat-image`, `nchat-thumbnails`, `nchat-image-clear` | Installed copies under `~/.local/bin` |
-| Cached all-chat browser | `utils/nchat-peek`, `utils/nchat-peek-view.py` | Installed Python file under `~/.local/lib` |
 | Recorder and transcriber | `utils/nchat-record.swift`, `utils/nchat-transcribe.swift` | `src/featuremedia.h`, `src/featureutil.h`, native helper apps |
 | Kitty badge integration | `src/terminalbadge.h`, `utils/nchat_badge.py`, `utils/nchat_badge_auth.py` | Narrow opt-in Kitty authorization and acknowledged badge updates |
 | Screen navigation workaround | `utils/screen-scroll.conf` | Its source line in `~/.screenrc` and loaded Screen settings |
@@ -214,8 +213,6 @@ Legacy five-argument helper calls and custom renderer commands remain supported.
 A small per-core terminal marker under the thumbnail cache detects a new output
 TTY. Graphics-clear helpers invalidate it so retained frames reload safely.
 Deploy `nchat-thumbnails`, `nchat-image-clear` and `nchat-image` with this core.
-The installed `nchat-peek-view.py` also calls the clear helper on exit to invalidate
-shared-terminal image state after cached previews.
 The native graphics regression is `utils/test-thumbnail-placements.py`, invoked
 by `utils/test-notifications.sh` using Kitty's embedded Python. All fixtures use
 isolated PTYs and temporary synthetic images.
@@ -231,7 +228,7 @@ isolated PTYs and temporary synthetic images.
 | `history/<profile>/db.sqlite` | Per-account message and metadata cache |
 | `local-features/state` | Persistent terminal drafts, local folders and bookmarks |
 | `widget-replies/` | Private reply/read/poll requests and acknowledgements |
-| `peek-downloads/` | Private explicit-download requests |
+| `peek-downloads/` | Private explicit-download request folder used by the widget and other local tools |
 | `widget-dismissed.json` | Exact message IDs hidden by local Dismiss |
 | `menubar-state.json` | Widget diagnostic snapshot |
 | `menubar-error.log`, `log.txt` | Widget launch errors and core logs, potentially private |
@@ -435,7 +432,6 @@ objects, making a fresh relevant build important.
 | Isolated experimental probe | In `lib/wmchat/go`, `go test -race -count=1 ./cmd/viewonce-probe` and `go vet ./cmd/viewonce-probe` |
 | Screen queue freeze | `python3 utils/test-screen-scroll.py` |
 | Helper upgrade safety | `python3 utils/test-macos-helper-install.py` |
-| Cached-browser synthetic behavior | `python3 utils/nchat-peek-view.py --self-test` |
 | Presence poller scheduling and persistence | `sh utils/test-presence-poller.sh` |
 
 Go tests involving the C++ host logger can need the existing wrapper's native
@@ -697,7 +693,7 @@ publish titles and refresh the visible list while preserving unread state.
   affect playback. Images use terminal rendering with `P` for Preview where
   configured.
 - Recognized view-once media carries a label and suppresses automatic preview
-  and download in terminal/widget/peek. Ctrl+V is the explicit opener. Missing
+  and download in the terminal and widget. Ctrl+V is the explicit opener. Missing
   WhatsApp payloads can remain phone-only.
 - The isolated Android login probe has web, android, android-qr9 and
   android-compat controls. Standard web authentication succeeded in an earlier
@@ -843,9 +839,6 @@ Command+A selects the message draft and Command+C copies selected preview text.
 Live clipboard/browser verification has narrower coverage than the synthetic
 keyboard wiring tests.
 
-Peek returns to its picker on Esc or q; F1/? opens help and F9 jumps to newest.
-The picker retains its query and selection. No launch key is assigned.
-
 <!-- The compact table below is a handover snapshot, not a second live status store. -->
 
 | Feature | Recorded status | Access | Implementation commits |
@@ -894,7 +887,6 @@ The picker retains its query and selection. No launch key is assigned.
 | Poll voter lists | Partial | Option-O → Refresh / optional F3 cached recovery | `e059c936`, `cab99b0f`, `8173b530`, `c9ae8e9e` |
 | Cached attachment browser | Live unverified | Option-Shift-F | `3a93d906` |
 | On-device transcription helper | Live unverified | Selected audio/video → Option-Shift-T | `1f12349f`, `84e7b4c7` |
-| Read-only all-chat peek | Config-dependent | Installed `nchat-peek` | `131e2d68`, `7457364d` |
 | Portable helper packaging | Offline verified | utils/install-macos-helpers.sh --dry-run / --upgrade --only NAME / --replace-reviewed NAME for reviewed legacy files | `369e7555`, `7457364d` |
 | Unified tools UI | Offline verified | F2 / form Ctrl-N adds newline, Enter saves field, Option-V pastes | `fc4dd3eb`, `fdd73db1`, `a5511765` |
 | Persistent textbox drafts | Offline verified | Automatic | `34627c18`, `ecfd6e72`, `6254ecd6` |
@@ -935,7 +927,7 @@ The picker retains its query and selection. No launch key is assigned.
 | WhatsApp locations | Live unverified | Account tools → Message details / Send location | `b1ad3dd3` |
 | WhatsApp business buttons | Live unverified | Account tools → Message details and buttons | `0be8ed57` |
 | WhatsApp native recordings | Live unverified | F2 recording workflow | `422acc43` |
-| WhatsApp delivered view-once media | Partial | Select message → Ctrl+V when payload exists / widget/peek keep preview hidden | `bc86302b`, `9787941c` |
+| WhatsApp delivered view-once media | Partial | Select message → Ctrl+V when payload exists. The widget keeps previews hidden. | `bc86302b`, `9787941c` |
 | WhatsApp historical poll recovery | Partial | F3 → cached WhatsApp poll → Recover message details / then Option-O | `20691592`, `8173b530`, `e9cf1b79` |
 | WhatsApp earlier-history request | Partial | Account tools → Request earlier history / F3 → preview → Recover message details | `20691592`, `8c511bf6`, `8173b530`, `e9cf1b79` |
 

@@ -27,8 +27,8 @@ def main():
         source.mkdir(parents=True)
         script = source / installer.name
         shutil.copyfile(installer, script)
-        for name in ("nchat-image", "nchat-thumbnails", "nchat-image-clear", "nchat-peek",
-                     "nchat-peek-view.py", "nchat_badge.py", "nchat_badge_auth.py",
+        for name in ("nchat-image", "nchat-thumbnails", "nchat-image-clear", "nchat-start",
+                     "nchat_badge.py", "nchat_badge_auth.py",
                      "nchat_emoji.py", "nchat_terminal_auth.py", "kitty-nchat.conf"):
             (source / name).write_text("fixture version one\n")
         for name in ("nchat Unread.app", "nchat-transcribe.app", "nchat-record.app"):
@@ -56,7 +56,7 @@ def main():
         assert "Would install" in run("--dry-run")
         assert snapshot(root) == before, "fresh dry-run wrote files"
         assert "Installed" in run()
-        assert len(json.loads(manifest.read_text())) == 13
+        assert len(json.loads(manifest.read_text())) == 12
         assert image.stat().st_mode & 0o777 == 0o755
         assert app.read_text() == "app fixture version one\n"
         assert state.stat().st_mode & 0o777 == 0o700
@@ -130,7 +130,7 @@ def main():
         image.chmod(0o755)
         (app.parent / "link").symlink_to(sentinel)
         before = snapshot(root)
-        assert "Up to date" in run("--upgrade", "--only", "nchat-image", "--only", "nchat-peek")
+        assert "Up to date" in run("--upgrade", "--only", "nchat-image", "--only", "nchat-thumbnails")
         assert snapshot(root) == before, "scoped upgrade touched an unselected bundle"
         assert "Refusing symlink" in run("--upgrade", "--replace-reviewed", "nchat Unread.app", success=False)
         assert snapshot(root) == before

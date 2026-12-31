@@ -42,8 +42,7 @@ state = prefix / ".nchat-helper-install"
 manifest = state / "installed.json"
 backups = state / "backups"
 targets = [(source_dir / name, prefix / "bin" / name, 0o755)
-           for name in ("nchat-image", "nchat-thumbnails", "nchat-image-clear", "nchat-peek", "nchat-start")]
-targets += [(source_dir / "nchat-peek-view.py", prefix / "lib/nchat-peek-view.py", 0o644)]
+           for name in ("nchat-image", "nchat-thumbnails", "nchat-image-clear", "nchat-start")]
 targets += [(source_dir / name, kitty / name, 0o644) for name in ("nchat_badge.py", "nchat_badge_auth.py",
                                                                                 "nchat_emoji.py", "nchat_terminal_auth.py")]
 targets += [(source_dir / "kitty-nchat.conf", kitty / "nchat-example.conf", 0o644)]
@@ -200,5 +199,5 @@ except (OSError, ValueError, subprocess.CalledProcessError) as error:
 print("\nNo nchat or Kitty configuration was changed, and no app was started.\n"
       "Add the helper bin directory to PATH, then review nchat-example.conf before including it in Kitty.\n"
       "Set attachment_open_command and thumbnail_command in ui.conf if those helpers are not on PATH.\n"
-      "Optional dependencies: fzf for nchat-peek; chafa for terminal images (otherwise native Quick Look opens).")
+      "Optional dependency: chafa for terminal images (otherwise native Quick Look opens).")
 PY
