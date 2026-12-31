@@ -48,7 +48,7 @@ inline bool PrivateId(const Key& key)
     user.find_first_not_of('0') != std::string::npos;
 }
 
-// Same complete-number rule as nchat-presence. Never infer a phone from LID digits.
+// Complete-number matching only. Never infer a phone from LID digits.
 inline std::string Phone(std::string value)
 {
   const auto first = value.find_first_not_of(" \t");

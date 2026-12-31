@@ -28,8 +28,6 @@ Features
 - View and save media (documents, photos, videos)
 - Show message read and edited indicators
 - Show user status (online, away, typing)
-- Browse one row per person with Telegram/WhatsApp status columns using
-  `nchat-presence`, with automatically refreshed status/history, name search, contact linking and F1/? help
 - Jump to next unread chat
 - Archive, pin and delete chats
 - Search messages within a chat

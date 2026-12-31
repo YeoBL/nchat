@@ -91,14 +91,16 @@ launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/local.nchat.screen.pli
 
 ### Favourite unread messages
 
-The menu-bar icon turns amber while the widget shows unread messages from a
-favourite chat. Manage WhatsApp chats in its built-in Favorites list. For
+While the widget shows unread messages from a favourite chat, the menu-bar
+icon adds a small amber star to that service's bubble: lower right on the
+WhatsApp bubble and upper left on the Telegram one when both services have
+unread messages. Favourites on both services show both stars. Manage WhatsApp chats in its built-in Favorites list. For
 Telegram, use Settings → Chat Folders to create a folder called `Favorites`
 or `Favourites` and add the chats you want highlighted. nchat picks up folder
 and list updates automatically while connected. The widget's existing unread
 filters still apply, including for muted chats.
 
-Otherwise the icon colour shows where the unread messages come from: a soft
+The bubble colour always shows where the unread messages come from: a soft
 green bubble when they are all from WhatsApp, a light blue bubble when they
 are all from Telegram and a double bubble, one green and one blue, when both
 have unread messages. It stays plain when nothing is unread, when nchat is
@@ -163,8 +165,8 @@ presence_poll_hidden_detect_sec=172800
   nchat subscribes to both addresses when it knows the pair. A contact with
   only a LID is subscribed using that LID.
 - Cross-service selection uses complete phone numbers and the existing saved
-  matches in `presence-contact-links.json`, with the same matching rules as
-  the presence viewer. Edit manual matches with `m` in `nchat-presence`.
+  matches in `presence-contact-links.json`, with the same matching rules
+  everywhere.
   Matched counterparts on enabled accounts can extend the final tracked set
   beyond the recent-chat limits.
   Matching and recent-chat changes refresh within about one second. A person's
@@ -203,8 +205,7 @@ reserved, and -1 means unknown or hidden; heartbeat re-affirmations add
 `"hb":1`. Lines with `"mark":"hidden"` record when a contact was skipped.
 WhatsApp observations and heartbeats use the phone-number JID when the
 mapping is known and the `@lid` JID otherwise. Existing history keeps its
-original IDs, so a contact with older LID records can have a separate row in
-`nchat-presence list`. The CLI reads literal and hex-encoded WhatsApp JIDs.
+original IDs, so a contact with older LID records can appear under both IDs.
 Only genuine service observations are recorded, never guesses derived from
 the UI display state. Telegram sampling reads TDLib's local user cache (an
 offline read — no per-user server request); the server-side freshness comes
@@ -231,108 +232,6 @@ online whenever nchat runs. Set `presence_keep_available=0` to follow
 availability when dynamic status is enabled and disables the extra refreshes.
 `online_status_share=0` disables availability announcements. Quitting nchat
 still announces offline when status sharing is enabled.
-
-### Latest reported status screen
-
-Run `nchat-presence` or `nchat-presence current` for one row per person;
-`nchat-presence <name>` opens the same view filtered by name. It has
-separate Telegram and WhatsApp columns. Matching complete phone numbers join
-automatically, as do the same service identity across accounts. Each column
-keeps its own status and timestamps. A dash means that service has no contact in
-the current view. The selected-person panel shows both service identities and
-their report details. The header shows when the local cache was read. Both the
-status list and open activity history check for local updates every second.
-They reload changed files automatically while preserving your search, selected
-person and the history period you are viewing. Temporary read errors retry
-automatically. An already-running viewer needs one reopen after an upgrade.
-The header says **Auto-refresh**. Cached heartbeats do not renew freshness.
-The list, details, history and `--plain` use these labels:
-
-| Report | Label |
-|---|---|
-| Online report at most five minutes old / older | `Reported online · … ago` / `Was online · … ago` |
-| Report more than a minute in the future | `Clock mismatch` |
-| Exact last seen | `Last seen today …` or `Last seen <date> …` |
-| Telegram coarse status | `Seen recently`, `Within a week` or `Within a month` |
-| Old offline or coarse report | ` · stale` appended |
-| Hidden / linked without samples / no contact on service | `Unavailable` / `No report` / `—` |
-| History open interval / lost end | `No end observed` / `End unknown` |
-
-The details under the list distinguish **Checked** (poll time) from **Last seen**
-(the service report). Flags render as country letters, with emoji
-modifiers and joiners simplified for stable terminal columns.
-
-Use arrows or j/k to select, Tab to cycle All/Telegram/WhatsApp, and /, Ctrl+F
-or f to search names, aliases or numbers. Formatted numbers with spaces, plus
-signs, parentheses and hyphens work. Results filter as you type. Enter finishes
-the query and arrow/page keys immediately navigate its results. Esc cancels
-search, r reads the cache again and q quits. F1 or ? opens help outside text
-entry. Page Up/Page Down and g/G move through longer lists.
-Tab filters people who have the selected service while preserving both columns.
-Press **Enter** on a selected contact to open their online activity, newest
-first. The wide table shows a full date, start/end times including seconds,
-estimated duration and full service name. Cross-midnight ends include their
-own date. Narrow windows show the same details in compact cards. Open or lost
-end times say **No end observed** or **End unknown**, and their duration is
-**Unknown**. Exact last-seen reports outside observed online periods are also shown, marked with `*`.
-Their reported time appears in the End column, with Unknown start and duration.
-This includes activity reported after a logging gap, such as a computer restart.
-Repeated timestamps and reports covered by an observed period are suppressed.
-The `~` prefix marks an estimated duration. Online periods begin at the first observed online
-sample, so their actual start may be earlier. The footer shows your position in
-the history. Arrow/page keys and g/G navigate, r reloads while preserving your
-position, and q or Esc returns to contacts. The legacy `show` command prints the
-underlying samples.
-The list uses proportional columns when values fit and compact person cards
-when they do not. `--plain` prints the paired-column snapshot and is
-selected automatically for piped output. `NO_COLOR=1` requests monochrome.
-The screen updates displayed ages between automatic refreshes.
-
-When phone metadata is missing, select a person and press **m**. Choose their
-contact on the other service by typing their name or number immediately. Use
-arrows to choose and press Enter once to link, or Escape to cancel. The picker
-shows each contact’s service and name, includes cached private contacts without
-presence observations, excludes self/group identities, and places matching names first. People already paired
-with the source service are excluded. A conflicting second link to the same
-account is rejected under the preference lock. Use u to unlink before changing
-a match. A linked counterpart
-without an observation shows **No report**. Name equality alone leaves identities separate until this
-confirmation. Search matches all linked aliases, identifiers and full cached numbers. Press **u** to
-remove a selected person's manual links. Automatic phone/account matches still
-apply. Multiple accounts retain their records, with the newest genuine report
-chosen for each service column.
-
-Confirmed display links are stored privately in
-`<config>/presence-contact-links.json` with mode `0600`, using a lock and atomic
-replacement. These private preferences group display rows and supply matched contacts to
-the core presence poller. Link and Unlink update that file. Browsing and refresh read the existing cache and reports. Invalid saved
-preferences preserve the automatic view and display a warning, and a failed save
-retains the previous file.
-
-The weighted review and its checks are in
-[nchat presence UI scorecard](nchat-presence-ui-review.md).
-
-Read the history with the explicit legacy `nchat-presence` commands:
-`nchat-presence list [pattern]` shows every tracked contact with its latest
-state; `nchat-presence summary [pattern]` summarizes one contact (first
-sample, last record, last state, genuine online events, heartbeat count,
-hidden mark); and `nchat-presence show <pattern>` prints the most recent
-history rows (the last 200 by default; `--all` removes the cap; hidden
-markers share the budget). Patterns match user ids/numbers and, when the
-local cache is readable, display names (case-insensitive); `--no-names`
-skips the cache lookup, `--profile` filters by account,
-`--dir`/`--appdir` override the locations, `--since`/`--until` take
-`YYYY-MM-DD [HH:MM]` (applied to markers too), and
-`--no-heartbeats`/`--online-only` filter rows. Timestamps carry a numeric
-UTC offset. Heartbeat rows re-affirm the last genuine observation and are
-never counted as new online events; a contact is shown as skipped only
-while its hidden mark is not followed by any observable sample, and the
-samples are historical records — they cannot establish that someone is
-online right now. WhatsApp contacts are matched by their full JID
-(`<number>@s.whatsapp.net`) or a substring of it; display names resolve
-through the cache's phone column only for complete, unmasked numbers
-(masked entries stay ids). The helper only reads the local files; it never
-contacts any service.
 
 ## Menu-bar unread widget
 

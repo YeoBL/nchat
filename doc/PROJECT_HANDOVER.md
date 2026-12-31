@@ -478,46 +478,6 @@ The frame returned Online. Recipient-side notifications require a live user
 check.
 
 
-### Last-seen reports after a logging gap
-
-Implementation `8195b994` fixes the history reader discarding exact offline
-last-seen timestamps unless an online start had also been observed. After a
-computer restart, the collector can receive a newer last-seen value while
-having missed that session's start. `online_intervals` now retains such reports
-as `end_kind=last_seen`, `start_ts=None`, with the reported time in `end_ts`.
-`person_intervals` sorts them by the reported time alongside observed periods.
-The table marks them `*` and shows Unknown start/duration.
-
-Heartbeats, coarse statuses and seen values after their report timestamps do
-not create point observations. Repeated timestamps and points within observed
-periods are suppressed using sorted coverage ranges. History data on disk is
-read through the existing parser. The expanded presence UI regression covers
-these cases and native last-seen-only history. The original helper self-test
-also passes. A real-cache comparison confirms a newer current-day report is
-included. The tested helper was installed atomically with a private recovery
-copy of its predecessor. Installed bytes and self-tests were checked. Open
-helper sessions need reopening. A complete session cannot be reconstructed
-without its start.
-
-### Presence history layout and incorrect manual matches
-
-On 10 November 2026, a contact appeared to disappear because saved manual links
-merged distinct Telegram identities into one WhatsApp person. The viewer chose
-one of their names for the combined row. The reported associations were repaired
-privately with a recovery copy under
-`~/.local/state/nchat/presence-link-backups/`. Private identities and matching
-preferences are excluded from Git. The core reads preference changes on its
-next selection refresh.
-
-`e172760c` excludes already-paired people from the other-service picker and
-rejects a second conflicting same-account identity at the preference writer.
-`c183761f` replaces the history's `+N` day offsets with full dates and seconds,
-full service names, explicit unknown ends, compact narrow layouts and a range
-counter. Reload retains history position. `utils/test-presence-current.py`
-checks both the matching failure and the layouts, including native PTY history
-entry, resize and exit. The installed Python helper must be reopened to load
-new code. No core restart is required for these helper changes.
-
 ### Cross-service presence selection
 
 Implementation `68bc2050` changes `UiModel::Impl::ProcessPresencePoll` to use a
@@ -533,11 +493,11 @@ falls back to automatic matching on invalid/unreadable snapshots and does not
 write the user's matching preferences. `utils/test-notification-handlers.cpp`
 contains the production-model regression, including counterpart persistence.
 The full build, production notification/rendering regressions, standalone
-scheduling/persistence tests and presence viewer self-test passed. Restarted on
+scheduling/persistence tests passed. Restarted on
 10 November 2026 in original Screen `15976.nchat`, window `0`, shell `15977`,
 terminal `ttys002`, core PID `54177`. The frame returned Online. The previously
 unrecorded WhatsApp counterpart entered the tracked set, delivered a real
-last-seen update, and appeared in the installed viewer alongside Telegram.
+last-seen update alongside Telegram.
 No test message or explicit read receipt was sent. See `changes.md`.
 
 
@@ -783,34 +743,6 @@ remains unverified. For already stale Telegram content, reopen the chat and
 scroll to the relevant page to initiate reconciliation.
 
 ## Feature inventory and access
-
-The `nchat-presence` helper now opens a current-status browser by default.
-It combines matching people into one row with separate Telegram/WhatsApp columns,
-using complete cached phone numbers or the same service identity across accounts.
-For missing metadata, m opens a cached-private-contact picker. Type a name or
-number immediately, use arrows to choose, and Enter once confirms a local link.
-Escape cancels. Cached counterparts without observations show No report. u removes manual links. Private display preferences live in
-`<config>/presence-contact-links.json`, with atomic writes and a separate lock.
-Same-name contacts require explicit confirmation. Search includes linked aliases
-and complete cached numbers, including formatted number queries.
-Its source is `utils/nchat-presence` and its installed entry point is
-`/Users/bingl/.local/bin/nchat-presence`. Use `current --plain` for grouped text.
-Tab cycles All/Telegram/WhatsApp; F1 or ? opens help, / or Ctrl+F (also f)
-searches names/numbers, r reloads the cache immediately and q quits. Both status and an open history detect changed
-local history, contact databases/WALs and manual links every second. Unchanged
-files are checked by metadata without reparsing. Automatic refresh retains the
-query, selected identity and history anchor, and retries read failures. Existing
-viewer processes must be reopened once to load an installed helper update.
-Search filters while typing. Arrow/page keys leave text-entry
-mode and navigate results.
-The Auto-refresh view labels reported or previously online statuses, marks stale
-offline and coarse reports after five minutes, and ignores heartbeat records for
-freshness. Regression coverage is `python3 utils/test-presence-current.py`.
-The weighted acceptance review is `doc/nchat-presence-ui-review.md`. This helper
-was upgraded directly with a private recovery copy under
-`~/.local/.nchat-helper-install/backups`. The portable helper installer's target
-list currently omits `nchat-presence`, so review and deploy its installed copy
-explicitly when editing it.
 
 This compact inventory was copied from the `changes.md` feature table at source
 `9e4bc1a3`. Each status preserves the recorded verification level. “Offline
