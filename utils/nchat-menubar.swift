@@ -124,6 +124,10 @@ struct Snapshot: Codable {
     var hasFavouriteUnread: Bool {
         !syncOffline && error == nil && chats.contains { $0.isFavourite == true && $0.count > 0 }
     }
+    // Services whose favourite chats have unreads; each gets an amber star on the icon.
+    var favouriteUnreadServices: Set<String> {
+        hasFavouriteUnread ? Set(chats.filter { $0.isFavourite == true && $0.count > 0 }.map(\.service)) : []
+    }
     var title: String { syncOffline ? "nchat offline" : (error == nil ? "nchat \(total)" : "nchat ?") }
     // Which services the unread chats come from, for the menu-bar icon colour.
     var unreadServices: Set<String> {
@@ -469,11 +473,20 @@ final class Reader {
 // First tooltip line: what the icon's colour means (see unreadStatusColours).
 func colourLegend(_ state: Snapshot) -> String? {
     guard unreadStatusColours(state) != nil else { return nil }
-    if state.hasFavouriteUnread { return "Amber · a favourite chat has unread messages" }
     switch state.unreadServices {
     case ["WhatsApp"]: return "Green · unread messages from WhatsApp"
     case ["Telegram"]: return "Blue · unread messages from Telegram"
     default: return "Green and blue · unread messages from WhatsApp and Telegram"
+    }
+}
+
+// Second tooltip line, present only when the icon carries a favourite star.
+func favouriteLegend(_ state: Snapshot) -> String? {
+    switch state.favouriteUnreadServices {
+    case []: return nil
+    case ["WhatsApp"]: return "Amber star · a favourite WhatsApp chat has unread messages"
+    case ["Telegram"]: return "Amber star · a favourite Telegram chat has unread messages"
+    default: return "Amber stars · favourite WhatsApp and Telegram chats have unread messages"
     }
 }
 
@@ -482,7 +495,7 @@ func menuLines(_ snapshot: Snapshot) -> [String] {
     if let error = snapshot.error { return ["Cache unavailable — retrying", error] }
     if snapshot.chats.isEmpty { return ["No unread messages"] }
     let pinned = snapshot.chats.filter { $0.isFavourite == true } + snapshot.chats.filter { $0.isFavourite != true }
-    return [colourLegend(snapshot)].compactMap { $0 } + pinned.map {
+    return [colourLegend(snapshot), favouriteLegend(snapshot)].compactMap { $0 } + pinned.map {
         // Control characters in a chat name must not create fake menu rows.
         let name = $0.name.components(separatedBy: .controlCharacters).joined(separator: " ")
         let favourite = $0.isFavourite == true ? " · Favourite" : ""
@@ -505,11 +518,10 @@ let whatsAppStatusColour = statusColour(dark: 0x57C485, light: 0x1E8A4E)
 let telegramStatusColour = statusColour(dark: 0x7CC4FF, light: 0x1F6FD1)
 let favouriteStatusColour = statusColour(dark: 0xFFC857, light: 0xA65E00) // "Amber"; also the popover ★.
 
-// Favourite unreads stay amber. Otherwise green means only WhatsApp, blue only
-// Telegram, and both services show a green-and-blue double bubble. No unreads,
-// offline and errors keep the template icon.
+// Green means only WhatsApp, blue only Telegram, and both services show a
+// green-and-blue double bubble. A favourite adds an amber star to its service's
+// bubble (unreadStatusImage). No unreads, offline and errors keep the template icon.
 func unreadStatusColours(_ state: Snapshot) -> [NSColor]? {
-    if state.hasFavouriteUnread { return [favouriteStatusColour] }
     let services = state.unreadServices
     if services.isEmpty { return nil }
     if services == ["WhatsApp"] { return [whatsAppStatusColour] }
@@ -523,7 +535,10 @@ func unreadStatusImage(_ state: Snapshot) -> NSImage? {
         colours?.count == 2 ? "bubble.left.and.bubble.right.fill" :
         (state.total > 0 ? "bubble.left.fill" : "bubble.left")
     let services = state.unreadServices
-    let description = state.hasFavouriteUnread ? "Unread from a favourite chat" :
+    let favourites = state.favouriteUnreadServices
+    let description = favourites == ["WhatsApp"] ? "Unread from a favourite WhatsApp chat" :
+        favourites == ["Telegram"] ? "Unread from a favourite Telegram chat" :
+        !favourites.isEmpty ? "Unread from favourite WhatsApp and Telegram chats" :
         services == ["WhatsApp"] ? "nchat unread WhatsApp messages" :
         services == ["Telegram"] ? "nchat unread Telegram messages" :
         services.isEmpty ? "nchat unread messages" : "nchat unread WhatsApp and Telegram messages"
@@ -531,9 +546,50 @@ func unreadStatusImage(_ state: Snapshot) -> NSImage? {
     if let colours = colours {
         let coloured = image?.withSymbolConfiguration(.init(paletteColors: colours))
         coloured?.isTemplate = false
+        if let coloured = coloured, !favourites.isEmpty {
+            let starred = favouriteStarred(coloured, stars: favouriteStarCorners(services: services, favourites: favourites))
+            starred.accessibilityDescription = description
+            return starred
+        }
         if let coloured = coloured { return coloured }
     }
     image?.isTemplate = true
+    return image
+}
+
+enum StarCorner: Equatable { case bottomTrailing, topLeading }
+
+// In the double bubble the front (lower right) bubble is WhatsApp's and the back
+// (upper left) one Telegram's, so each favourite's star sits on its own bubble.
+func favouriteStarCorners(services: Set<String>, favourites: Set<String>) -> [StarCorner] {
+    if services.count < 2 { return favourites.isEmpty ? [] : [.bottomTrailing] }
+    return (favourites.contains("WhatsApp") ? [StarCorner.bottomTrailing] : []) +
+        (favourites.contains("Telegram") ? [StarCorner.topLeading] : [])
+}
+
+// Draws amber stars over the coloured bubble, each cut out of the bubble behind
+// it so it stays legible on any menu-bar background.
+func favouriteStarred(_ bubble: NSImage, stars: [StarCorner]) -> NSImage {
+    let star = NSImage(systemSymbolName: "star.fill", accessibilityDescription: nil)?
+        .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 8, weight: .bold)
+            .applying(.init(paletteColors: [favouriteStatusColour])))
+    let side: CGFloat = 9, ring: CGFloat = 1.5, overhang: CGFloat = 3
+    let size = NSSize(width: bubble.size.width + overhang * 2, height: bubble.size.height + overhang * 2)
+    let image = NSImage(size: size, flipped: false) { _ in
+        let body = NSRect(x: overhang, y: overhang, width: bubble.size.width, height: bubble.size.height)
+        bubble.draw(in: body)
+        for corner in stars {
+            let rect = corner == .bottomTrailing ?
+                NSRect(x: body.maxX - side + overhang, y: body.minY - overhang, width: side, height: side) :
+                NSRect(x: body.minX - overhang, y: body.maxY - side + overhang, width: side, height: side)
+            NSGraphicsContext.current?.compositingOperation = .destinationOut
+            NSBezierPath(ovalIn: rect.insetBy(dx: -ring, dy: -ring)).fill()
+            NSGraphicsContext.current?.compositingOperation = .sourceOver
+            star?.draw(in: rect)
+        }
+        return true
+    }
+    image.isTemplate = false
     return image
 }
 
@@ -1796,7 +1852,7 @@ final class UnreadPopoverController: NSViewController, NSTextViewDelegate {
             }
         case .failed(let detail): sendStatuses[chat.key] = detail + followUpSuffix
         case .unknown:
-            sendStatuses[chat.key] = "Send unconfirmed. Check the chat before resending." + followUpSuffix
+            sendStatuses[chat.key] = "Message may still be sent; check the chat before resending." + followUpSuffix
             unconfirmedTexts[chat.key] = text
         }
         updateComposer()
@@ -2021,6 +2077,10 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     func toggleChat(_ chat: UnreadChat) {
+        // Never leave the composer addressed to a chat that is closed or no longer the one opened.
+        if let active = content.replyChat, active.key == chat.key || !content.expanded.contains(chat.key) {
+            content.closeComposer() // Keeps the draft under its own chat.
+        }
         if content.expanded.contains(chat.key) {
             imageRequests.removeValue(forKey: chat.key)
             content.expanded.remove(chat.key)
@@ -2677,7 +2737,7 @@ func testMarkReadConfirmation() {
         send(.send, .accepted)
         send(.send, .failed("nchat is not running. Draft kept."))
         send(.send, .unknown)
-        assert(spoken == ["Submitted to WhatsApp.", "nchat is not running. Draft kept.", "Send unconfirmed. Check the chat before resending."])
+        assert(spoken == ["Submitted to WhatsApp.", "nchat is not running. Draft kept.", "Message may still be sent; check the chat before resending."])
         spoken.removeAll()
         ui.requestMarkRead(chat)
         ui.completeMarkRead(ui.markingRead[chat.key]!, outcome: .accepted)
@@ -2838,14 +2898,36 @@ func selfTest() throws {
     expect(unreadStatusColours(Snapshot(chats: [tg])) == [telegramStatusColour])
     expect(unreadStatusColours(Snapshot(chats: [wa, tg])) == [whatsAppStatusColour, telegramStatusColour])
     expect(unreadStatusImage(Snapshot(chats: [wa, tg]))?.accessibilityDescription == "nchat unread WhatsApp and Telegram messages")
-    expect(unreadStatusColours(Snapshot(chats: [favouriteWa, tg])) == [favouriteStatusColour])
+    var favouriteTg = tg; favouriteTg.isFavourite = true
+    expect(unreadStatusColours(Snapshot(chats: [favouriteWa, tg])) == [whatsAppStatusColour, telegramStatusColour]) // Service colours stay.
+    expect(unreadStatusColours(Snapshot(chats: [favouriteWa])) == [whatsAppStatusColour])
+    expect(Snapshot(chats: [favouriteWa, tg]).favouriteUnreadServices == ["WhatsApp"])
+    expect(Snapshot(chats: [favouriteWa, favouriteTg]).favouriteUnreadServices == ["WhatsApp", "Telegram"])
+    expect(Snapshot(chats: [favouriteWa], syncOffline: true).favouriteUnreadServices.isEmpty)
+    expect(favouriteStarCorners(services: ["WhatsApp"], favourites: ["WhatsApp"]) == [.bottomTrailing])
+    expect(favouriteStarCorners(services: ["Telegram"], favourites: ["Telegram"]) == [.bottomTrailing])
+    expect(favouriteStarCorners(services: ["WhatsApp", "Telegram"], favourites: ["WhatsApp"]) == [.bottomTrailing])
+    expect(favouriteStarCorners(services: ["WhatsApp", "Telegram"], favourites: ["Telegram"]) == [.topLeading])
+    expect(favouriteStarCorners(services: ["WhatsApp", "Telegram"], favourites: ["WhatsApp", "Telegram"]) == [.bottomTrailing, .topLeading])
+    expect(favouriteStarCorners(services: ["WhatsApp", "Telegram"], favourites: []).isEmpty)
+    let plainBoth = unreadStatusImage(Snapshot(chats: [wa, tg]))!
+    let starredBoth = unreadStatusImage(Snapshot(chats: [wa, favouriteTg]))!
+    expect(starredBoth.isTemplate == false && starredBoth.size.width > plainBoth.size.width) // Room for the star.
+    expect(starredBoth.accessibilityDescription == "Unread from a favourite Telegram chat")
+    expect(unreadStatusImage(Snapshot(chats: [favouriteWa]))?.accessibilityDescription == "Unread from a favourite WhatsApp chat")
+    expect(unreadStatusImage(Snapshot(chats: [favouriteWa, favouriteTg]))?.accessibilityDescription == "Unread from favourite WhatsApp and Telegram chats")
+    expect(menuLines(Snapshot(chats: [favouriteTg])).prefix(2) == ["Blue · unread messages from Telegram",
+        "Amber star · a favourite Telegram chat has unread messages"])
+    expect(menuLines(Snapshot(chats: [favouriteWa, favouriteTg])).prefix(2) == ["Green and blue · unread messages from WhatsApp and Telegram",
+        "Amber stars · favourite WhatsApp and Telegram chats have unread messages"])
     expect(unreadStatusColours(Snapshot(chats: [wa, tg], syncOffline: true)) == nil)
     expect(unreadStatusColours(Snapshot(chats: [wa], error: "busy")) == nil)
     expect(unreadStatusImage(Snapshot(chats: [tg]))?.isTemplate == false)
     expect(menuLines(Snapshot(chats: [wa])).first == "Green · unread messages from WhatsApp")
     expect(menuLines(Snapshot(chats: [tg])).first == "Blue · unread messages from Telegram")
     expect(menuLines(Snapshot(chats: [wa, tg])).first == "Green and blue · unread messages from WhatsApp and Telegram")
-    expect(menuLines(Snapshot(chats: [tg, favouriteWa])) == ["Amber · a favourite chat has unread messages",
+    expect(menuLines(Snapshot(chats: [tg, favouriteWa])) == ["Green and blue · unread messages from WhatsApp and Telegram",
+        "Amber star · a favourite WhatsApp chat has unread messages",
         "1 · W — WhatsApp · Favourite", "2 · T — Telegram"]) // Favourites listed first, as in the popover.
     expect(menuLines(Snapshot(chats: [wa, tg], syncOffline: true)).first == "nchat is not running — unread count may be out of date")
     expect(menuLines(Snapshot(chats: [wa], error: "busy")).first == "Cache unavailable — retrying")
@@ -2862,8 +2944,8 @@ func selfTest() throws {
     expect(hex(telegramStatusColour, .darkAqua) == "7CC4FF" && hex(telegramStatusColour, .aqua) == "1F6FD1")
     expect(hex(favouriteStatusColour, .darkAqua) == "FFC857" && hex(favouriteStatusColour, .aqua) == "A65E00")
     print("PASS: softened status colours resolve to their dark and light values")
-    print("PASS: status tooltip's first line names the colour meaning (amber, green, blue, green and blue); per-chat lines follow, favourites first")
-    print("PASS: menu-bar icon is green for WhatsApp-only, blue for Telegram-only, a green-and-blue double bubble for both; favourites stay amber; empty/offline/error stay plain")
+    print("PASS: status tooltip names the colour meaning (green, blue, green and blue), then any favourite star by service; per-chat lines follow, favourites first")
+    print("PASS: menu-bar icon is green for WhatsApp-only, blue for Telegram-only, a green-and-blue double bubble for both; a favourite adds an amber star on its own service's bubble; empty/offline/error stay plain")
     try expect(dismissReader.preview(selected).isEmpty)
     try expect(Data(contentsOf: URL(fileURLWithPath: path)) == cacheBeforeClear)
     let reopened = Reader(root: root.appendingPathComponent("history").path, checkBackend: false)
